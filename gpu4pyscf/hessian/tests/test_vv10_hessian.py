@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections
 import unittest
 import numpy as np
 import cupy as cp
@@ -34,6 +35,20 @@ class _LibraryWithout:
         if name == self._name:
             raise AttributeError(name)
         return getattr(self._library, name)
+
+class _CountedLibrary:
+    '''A compiled library that counts the calls of each of its functions'''
+    def __init__(self, library):
+        self._library = library
+        self.calls = collections.Counter()
+
+    def __getattr__(self, name):
+        f = getattr(self._library, name)
+
+        def counted(*args, **kwargs):
+            self.calls[name] += 1
+            return f(*args, **kwargs)
+        return counted
 
 def setUpModule():
     global mol, mol_unrestricted
@@ -751,13 +766,41 @@ class KnownValues(unittest.TestCase):
         assert np.linalg.norm(test_dF[0] - reference_dF[0]) < 1e-8
         assert np.linalg.norm(test_dF[1] - reference_dF[1]) < 1e-8
 
+    def test_vv10_terms_blocks_in_pieces(self):
+        # The loops of the VV10 terms over pieces of the grid blocks, as with little free
+        # device memory (rks._grid_response_blocks): the same values, with the grid
+        # response and without it
+        fraction = rks_hess.GRID_RESPONSE_MEM_FRACTION
+        try:
+            for m, restricted in ((mol, True), (mol_unrestricted, False)):
+                mf = make_mf(m, vv10_only = True, density_fitting = True, restricted = restricted, nlcgrid = (10,14))
+                for grid_response in (False, True):
+                    hess_obj = mf.Hessian()
+                    hess_obj.grid_response = grid_response
+                    d2, d1 = [], []
+                    for f in (fraction, 1e-12):
+                        rks_hess.GRID_RESPONSE_MEM_FRACTION = f
+                        d2.append(_get_enlc_deriv2(hess_obj, mf.mo_coeff, mf.mo_occ, max_memory = None))
+                        out = _get_vnlc_deriv1(hess_obj, mf.mo_coeff, mf.mo_occ, max_memory = None)
+                        d1.append(out if isinstance(out, tuple) else (out,))
+                    assert float(abs(d2[0]).max()) > 1e-6
+                    assert float(abs(d2[1] - d2[0]).max()) < 1e-10, (restricted, grid_response)
+                    for a, b in zip(*d1):
+                        assert float(abs(a).max()) > 1e-6
+                        assert float(abs(cp.asarray(b) - cp.asarray(a)).max()) < 1e-10, (restricted, grid_response)
+        finally:
+            rks_hess.GRID_RESPONSE_MEM_FRACTION = fraction
+
     def test_vv10_terms_shared(self):
         # Inside hess_elec the Fock derivative takes f_t from the energy
         # second derivative: of the orbital response of the density, to which
         # it adds the part of the grid response from the kernel by atom, or,
         # where the second derivative has the grid response, all of it; and
         # without the grid response in the Fock derivative
-        # (nlc_fock_grid_response), the one of the orbital response as it is
+        # (nlc_fock_grid_response), the one of the orbital response as it is.
+        # Where the second derivative has the grid response, the Fock
+        # derivative also takes the pair sums of the derivatives of the
+        # weights and of the grid points from it ('grid_terms').
         for restricted, m in ((True, mol), (False, mol_unrestricted)):
             mf = make_mf(m, vv10_only = True, density_fitting = True, restricted = restricted, nlcgrid = (10,14))
             hess_obj = mf.Hessian()
@@ -773,15 +816,27 @@ class KnownValues(unittest.TestCase):
                 try:
                     test_de2 = _get_enlc_deriv2(hess_obj, mf.mo_coeff, mf.mo_occ, max_memory = None)
                     assert hess_obj._nlc_shared['f_t'][0] == ('full' if grid_response else 'orbital')
-                    test_dF = _get_vnlc_deriv1(hess_obj, mf.mo_coeff, mf.mo_occ, max_memory = None)
+                    assert ('grid_terms' in hess_obj._nlc_shared) == grid_response
+                    kernels = _CountedLibrary(rks_hess.libgdft)
+                    with lib.temporary_env(rks_hess, libgdft = kernels):
+                        test_dF = _get_vnlc_deriv1(hess_obj, mf.mo_coeff, mf.mo_occ, max_memory = None)
                     assert 'f_t' not in hess_obj._nlc_shared
+                    assert 'grid_terms' not in hess_obj._nlc_shared
+                    # the two kernels of the grid terms: not called where they were kept
+                    ncalls = 1 if fock_grid_response and not grid_response else 0
+                    assert kernels.calls['VXC_vv10nlc_hess_eval_EUW_with_weight1'] == ncalls
+                    assert kernels.calls['VXC_vv10nlc_hess_eval_EUW_grid_response_offdiagonal'] == ncalls
 
                     # what was kept for other orbitals is not used
                     _get_enlc_deriv2(hess_obj, mf.mo_coeff, mf.mo_occ, max_memory = None)
                     kind, mo_kept, mask, f_rho_t, f_gamma_t = hess_obj._nlc_shared['f_t']
                     hess_obj._nlc_shared['f_t'] = (kind, mo_kept * 1.1, mask, f_rho_t * 0, f_gamma_t * 0)
+                    if grid_response:
+                        mo_kept, mask, f_rho_grid, f_gamma_grid = hess_obj._nlc_shared['grid_terms']
+                        hess_obj._nlc_shared['grid_terms'] = (mo_kept * 1.1, mask, f_rho_grid * 0, f_gamma_grid * 0)
                     other_dF = _get_vnlc_deriv1(hess_obj, mf.mo_coeff, mf.mo_occ, max_memory = None)
                     assert 'f_t' not in hess_obj._nlc_shared
+                    assert 'grid_terms' not in hess_obj._nlc_shared
                     # with a compiled library that has no kernel by atom
                     _get_enlc_deriv2(hess_obj, mf.mo_coeff, mf.mo_occ, max_memory = None)
                     with lib.temporary_env(rks_hess, libgdft = _LibraryWithout(
@@ -829,6 +884,11 @@ class KnownValues(unittest.TestCase):
         assert test.shape == ref.shape
         assert float(abs(ref).max()) > 1e-4
         assert float(abs(test - ref).max()) < 1e-12
+        # one trial density at a time in a block of grid points (a device with little free
+        # memory, _response_batch_words)
+        with lib.temporary_env(rks_hess, _response_batch_words = lambda: 1):
+            one = nr_rks_fnlc_mo(mf, mol, mo_coeff, mo_occ, tagged)
+        assert float(abs(one - test).max()) < 1e-12
 
         # unrestricted: the densities of the two spins, as hessian.uhf.gen_vind makes them
         from gpu4pyscf.hessian.uks import nr_uks_fnlc_mo
@@ -853,6 +913,10 @@ class KnownValues(unittest.TestCase):
         for a, b in zip(ref, test):
             assert a.shape == b.shape
             assert float(abs(a).max()) > 1e-4
+            assert float(abs(a - b).max()) < 1e-12
+        with lib.temporary_env(rks_hess, _response_batch_words = lambda: 1):
+            one = nr_uks_fnlc_mo(mf, mol_unrestricted, mo_coeff, mo_occ, tagged)
+        for a, b in zip(one, test):
             assert float(abs(a - b).max()) < 1e-12
 
     def test_becke_weight_first_derivative(self):
@@ -946,6 +1010,34 @@ class KnownValues(unittest.TestCase):
 
                 assert cp.max(cp.abs(test_d2w - reference_d2w)) < 2e-7
                 assert cp.max(cp.abs(test_d2w_truncated - reference_d2w_truncated)) < 2e-7
+
+    def test_becke_weight_second_derivative_contracted(self):
+        # contract_d2weight_dAdB: the second derivatives of the weights contracted with values over
+        # the grid points, in sub-blocks, against the contraction of the array of get_d2weight_dAdB;
+        # for a grid in PySCF's order (several atoms in a sub-block), for one sorted by atoms with
+        # its padded points (one atom in a sub-block, as the Hessians call it), and for sub-blocks of
+        # 16 points and of all points at once
+        from gpu4pyscf.lib.cupy_helper import contract
+        for sort_by_atom in [False, True]:
+            for radii_adjust, stratmann in [(True, False), (False, True)]:
+                grids = gen_grid.Grids(mol)
+                grids.atom_grid = (30,110)
+                if not radii_adjust:
+                    grids.radii_adjust = None
+                if stratmann:
+                    grids.becke_scheme = gen_grid.stratmann
+                grids.build(sort_grids_of_each_atom = sort_by_atom)
+                ngrids = grids.coords.shape[0]
+                values = cp.asarray(np.random.default_rng(3).standard_normal(ngrids))
+                for grid_range in [(0, ngrids), (3000, 5000)]:
+                    g0, g1 = grid_range
+                    d2w = get_d2weight_dAdB(mol, grids, grid_range)
+                    ref = contract("ABdDg,g->ABdD", d2w, values[g0:g1])
+                    d2w = None
+                    for max_bytes in [mol.natm**2 * 9 * 8 * 16, None]:
+                        test = rks_hess.contract_d2weight_dAdB(mol, grids, grid_range, values[g0:g1],
+                                                               max_bytes = max_bytes)
+                        assert cp.max(cp.abs(test - ref)) < 1e-12 * max(1, float(cp.max(cp.abs(ref))))
 
     def test_grid_response_hessian_ghost_atom_far_away(self):
         mol = pyscf.M(

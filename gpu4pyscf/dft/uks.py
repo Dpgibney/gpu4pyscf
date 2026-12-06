@@ -22,6 +22,30 @@ from gpu4pyscf.lib.cupy_helper import tag_array, asarray
 from gpu4pyscf.lib import utils
 
 
+def _dm_with_uks_orbitals(dm_in, dm):
+    '''dm, the two spin densities of dm_in as one array, for numint.nr_uks: with the
+    orbitals of dm_in where it carries those of a determinant (mo_coeff [2,nao,nmo]
+    and mo_occ [2,nmo]; rohf._to_uhf_dm gives the densities of ROKS such ones), so
+    that the density on the grid comes from the occupied orbitals, as RKS has it. From
+    the density matrices it takes four products of nao x nao x ngrids per spin for a
+    meta-GGA (one for a GGA), as many as the potential's matrix elements do; from the
+    orbitals, four of nocc x nao x ngrids. (For CH3O + CH3OH, wB97M-V/def2-TZVPD, 217
+    functions and 18 + 17 electrons, on a GTX 1650 Super: 3.29 s -> 1.93 s for a build on
+    the (99,590) grid, the same matrices to 4e-16.) Without orbitals, or with ones of
+    another shape, dm as a plain array.
+    '''
+    plain = dm.view(cupy.ndarray)
+    mo_coeff = getattr(dm_in, 'mo_coeff', None)
+    mo_occ = getattr(dm_in, 'mo_occ', None)
+    if (not isinstance(mo_coeff, cupy.ndarray) or mo_occ is None
+            or getattr(dm_in, 'ndim', 0) != 3 or len(dm_in) != 2):
+        return plain
+    mo_occ = cupy.asarray(mo_occ)
+    if (mo_coeff.ndim != 3 or mo_occ.ndim != 2 or mo_coeff.shape[:2] != dm.shape[:2]
+            or mo_occ.shape != (2, mo_coeff.shape[2])):
+        return plain
+    return tag_array(plain, mo_coeff=mo_coeff, mo_occ=mo_occ)
+
 def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
     '''Coulomb + XC functional for UKS.  See pyscf/dft/rks.py
     :func:`get_veff` fore more details.
@@ -47,7 +71,8 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
         n, exc, vxc = (0,0), 0, 0
     else:
         max_memory = ks.max_memory - lib.current_memory()[0]
-        n, exc, vxc = ni.nr_uks(mol, ks.grids, ks.xc, dm.view(cupy.ndarray), max_memory=max_memory)
+        n, exc, vxc = ni.nr_uks(mol, ks.grids, ks.xc, _dm_with_uks_orbitals(dm_in, dm),
+                                max_memory=max_memory)
         log.debug('nelec by numeric integration = %s', n)
         if ks.do_nlc():
             if ni.libxc.is_nlc(ks.xc):

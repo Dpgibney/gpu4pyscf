@@ -357,7 +357,7 @@ class KnownValues(unittest.TestCase):
                 cupy.empty(threshold // 8 + 16)
             assert len(refused) == 3
             # and the allocations of the pool do not go there
-            a = cupy.zeros(1000)
+            cupy.zeros(1000)
             assert len(refused) == 3
 
             # other errors are passed on
@@ -370,6 +370,42 @@ class KnownValues(unittest.TestCase):
         finally:
             cupy.cuda.memory._malloc = cuda_malloc
             cupy_helper.set_conditional_mempool_malloc()
+
+    def test_launch_with_pool_released(self):
+        # A kernel whose launch fails is launched once more after the pool's unused
+        # blocks have gone back to the device; a second failure is the result
+        pool = cupy.get_default_memory_pool()
+        calls = []
+
+        def fails_once(a, b):
+            calls.append((a, b, pool.free_bytes()))
+            return 0 if len(calls) > 1 else 1
+
+        cupy.zeros(2**20)   # 8 MB of the pool, unused once the array is gone
+        assert pool.free_bytes() >= 8 * 2**20
+        assert cupy_helper.launch_with_pool_released(fails_once, 3, 4) == 0
+        assert [c[:2] for c in calls] == [(3, 4), (3, 4)]
+        assert calls[0][2] >= 8 * 2**20 and calls[1][2] == 0
+
+        calls.clear()
+        cupy.zeros(2**20)
+
+        def works(a):
+            calls.append(a)
+            return 0
+
+        assert cupy_helper.launch_with_pool_released(works, 5) == 0
+        assert calls == [5]
+        assert pool.free_bytes() >= 8 * 2**20   # nothing released without a failure
+
+        calls.clear()
+
+        def fails(a):
+            calls.append(a)
+            return 2
+
+        assert cupy_helper.launch_with_pool_released(fails, 6) == 2
+        assert calls == [6, 6]
 
 if __name__ == "__main__":
     print("Full tests for cupy helper module")

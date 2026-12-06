@@ -835,7 +835,6 @@ H       0.7570000000     0.0000000000    -0.4696000000
             hobj = mf.Hessian()
             mo_coeff = cp.asarray(mf.mo_coeff)
             mo_occ = cp.asarray(mf.mo_occ)
-            nao = mol.nao
 
             for device_fraction in (.5, 0.):
                 with lib.temporary_env(pcm_hessian, MO_INTEGRALS_DEVICE_FRACTION=device_fraction):

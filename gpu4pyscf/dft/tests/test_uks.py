@@ -125,6 +125,54 @@ class KnownValues(unittest.TestCase):
         print('| CPU - GPU |:', e_tot - e_ref)
         assert np.abs(e_tot - e_ref) < 1e-5 #-76.4728129216)
 
+    def test_uks_density_from_orbitals(self):
+        # get_veff hands numint.nr_uks the orbitals that a density carries
+        # (uks._dm_with_uks_orbitals): the same numbers of electrons, energy and
+        # potential as from the density matrices, also without electrons of one
+        # spin and for the densities of ROKS
+        import cupy
+        from gpu4pyscf.dft import roks
+        from gpu4pyscf.lib.cupy_helper import tag_array
+        h_atom = pyscf.M(atom='H 0 0 0', basis='def2-svp', spin=1, verbose=0)
+        for m, cls in ((mol, uks.UKS), (h_atom, uks.UKS), (mol, roks.ROKS)):
+            for xc in ('lda,vwn', 'pbe', 'tpss'):
+                mf = cls(m, xc=xc)
+                mf.grids.level = 1
+                mf.two_level = False
+                mf.max_cycle = 2
+                mf.kernel()
+                dm = mf.make_rdm1()
+                if cls is roks.ROKS:
+                    dm = roks._to_uhf_dm(dm)
+                plain = cupy.asarray(dm).view(cupy.ndarray)
+                tagged = uks._dm_with_uks_orbitals(dm, plain)
+                assert tagged.mo_coeff.shape == (2, m.nao, m.nao)
+                assert tagged.mo_occ.shape == (2, m.nao)
+                ni = mf._numint
+                n0, e0, v0 = ni.nr_uks(m, mf.grids, xc, plain)
+                n1, e1, v1 = ni.nr_uks(m, mf.grids, xc, tagged)
+                assert abs(n1 - n0).max() < 1e-11, (xc, n0, n1)
+                assert abs(n0.sum() - m.nelectron) < 1e-3
+                assert abs(e1 - e0) < 1e-11, (xc, e0, e1)
+                # (the potential of a spin without electrons is left out: libxc's changes by
+                # 1e-8 (VWN) to 1e-5 (PBE) with the last bit of the other spin's density)
+                nspin = 2 if m.nelec[1] else 1
+                dv = abs(v1 - v0)
+                assert dv[:nspin].max() < 1e-11, (xc, float(dv[:nspin].max()))
+        # no orbitals, or orbitals of another shape: the density matrices
+        mf = uks.UKS(mol, xc='pbe')
+        mf.grids.level = 1
+        mf.max_cycle = 1
+        mf.kernel()
+        dm = mf.make_rdm1()
+        plain = cupy.asarray(dm).view(cupy.ndarray)
+        for other in (plain,
+                      tag_array(plain, mo_coeff=dm.mo_coeff[0], mo_occ=dm.mo_occ[0]),
+                      tag_array(plain, mo_coeff=dm.mo_coeff, mo_occ=dm.mo_occ[0]),
+                      tag_array(plain, mo_coeff=tuple(dm.mo_coeff), mo_occ=dm.mo_occ)):
+            assert getattr(uks._dm_with_uks_orbitals(other, plain), 'mo_coeff', None) is None
+        assert getattr(uks._dm_with_uks_orbitals(plain[0], plain), 'mo_coeff', None) is None
+
     def test_uks_hf(self):
         print('-------- HF -------------')
         mf = mol.UKS(xc='hf')

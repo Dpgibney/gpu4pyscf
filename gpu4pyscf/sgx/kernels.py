@@ -210,7 +210,6 @@ def _gen_vrr(L, lmin, accumulate=True):
     are returned in the place of the number of terms.'''
     need = {}
     order = []
-    diffs = []
 
     def request(e, m):
         if sum(e) == 0 or (e, m) in need:

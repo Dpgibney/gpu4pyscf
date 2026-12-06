@@ -17,7 +17,9 @@ import numpy as np
 import cupy as cp
 import unittest
 import pytest
+from pyscf import lib
 from gpu4pyscf.dft import UKS
+from gpu4pyscf.hessian import rks as rks_hess
 from gpu4pyscf.hessian.uks import _get_exc_deriv2, _get_vxc_deriv1
 from gpu4pyscf.hessian.tests.test_vv10_hessian import numerical_d2e_dft
 from gpu4pyscf.hessian.tests.test_rks_hessian_grid_response import _get_exc_deriv2_numerical, _get_vxc_deriv1_numerical
@@ -655,6 +657,32 @@ class KnownValues(unittest.TestCase):
         # Translation invariance
         assert np.max(np.abs(np.sum(test_hessian, axis = 0))) < 1e-8
 
+    def test_hessian_grid_response_blocks_in_pieces(self):
+        # The XC terms with grid response over pieces of the grid blocks, as with little
+        # free device memory (rks._grid_response_blocks): the same values
+        from gpu4pyscf.hessian import rks as rks_hess
+        fraction = rks_hess.GRID_RESPONSE_MEM_FRACTION
+        try:
+            for xc in ('LDA', 'PBE', 'TPSS'):
+                mf = UKS(mol, xc = xc)
+                mf.grids.atom_grid = (20,50)
+                mf.conv_tol = 1e-10
+                mf.kernel()
+                assert mf.converged
+                hobj = mf.Hessian()
+                hobj.grid_response = True
+                d2, d1 = [], []
+                for f in (fraction, 1e-12):
+                    rks_hess.GRID_RESPONSE_MEM_FRACTION = f
+                    d2.append(_get_exc_deriv2(hobj, mf.mo_coeff, mf.mo_occ, mf.make_rdm1(), max_memory = None))
+                    d1.append(_get_vxc_deriv1(hobj, mf.mo_coeff, mf.mo_occ, max_memory = None))
+                assert float(abs(d2[0]).max()) > 1e-2
+                assert float(abs(d2[1] - d2[0]).max()) < 1e-10, (xc, float(abs(d2[1] - d2[0]).max()))
+                for spin in range(2):
+                    assert float(abs(d1[1][spin] - d1[0][spin]).max()) < 1e-10, xc
+        finally:
+            rks_hess.GRID_RESPONSE_MEM_FRACTION = fraction
+
     def test_hessian_grid_response_one_atom(self):
         mol = pyscf.M(
             atom = "F 0 -1 -2",
@@ -1055,6 +1083,40 @@ class KnownValues(unittest.TestCase):
 
         assert diff_d2EdAdB_full < 1e-1 and diff_d2EdAdB_full / max_d2EdAdB_full < 1e-7
         assert diff_d2EdAdB_orbital < 1e-1 and diff_d2EdAdB_orbital / max_d2EdAdB_full < 1e-7
+
+    def test_uks_d2rho_from_occupied_orbitals(self):
+        # as test_d2rho_from_occupied_orbitals of the restricted tests, for the densities of two spins,
+        # one of them also without electrons
+        rng = np.random.default_rng(6)
+        nao, ngrids, natm = 14, 37, 6
+        atom_of_aos = cp.asarray([4, 0, 0, 5, 4, 0, 5, 5, 4, 0, 4, 5, 0, 2], dtype = cp.int32)
+        mu = cp.asarray(rng.standard_normal((nao, ngrids)))
+        dmu_dr = cp.asarray(rng.standard_normal((3, nao, ngrids)))
+        d2mu_dr2 = rng.standard_normal((3, 3, nao, ngrids))
+        d2mu_dr2 = cp.asarray(d2mu_dr2 + d2mu_dr2.transpose(1, 0, 2, 3))
+        d3mu_dr3 = cp.asarray(rng.standard_normal((3, 3, 3, nao, ngrids)))
+        w_rho = cp.asarray(rng.standard_normal((2, ngrids)))
+        w_nabla = cp.asarray(rng.standard_normal((2, 3, ngrids)))
+        w_tau = cp.asarray(rng.standard_normal((2, ngrids)))
+        for nocc in ((4, 3), (4, 0)):
+            c = [cp.asarray(rng.standard_normal((nao, n))) for n in nocc]
+            dm = cp.stack([x @ x.T for x in c])
+            for xctype, weights in (('LDA', (w_rho,)), ('GGA', (w_rho, w_nabla)),
+                                    ('MGGA', (w_rho, w_nabla, w_tau))):
+                for orbital, grid in ((True, True), (True, False), (False, True)):
+                    args = (dm, xctype, natm, atom_of_aos, 2, mu, dmu_dr, d2mu_dr2, d3mu_dr3) + weights
+                    ref = uks_contract_d2rho_dAdB_sparse(*args, with_orbital_response = orbital,
+                                                         with_grid_response = grid)
+                    test = uks_contract_d2rho_dAdB_sparse(*args, with_orbital_response = orbital,
+                                                          with_grid_response = grid, occ_coeff_masked = c)
+                    scale = float(cp.abs(ref).max())
+                    assert scale > 1
+                    assert float(cp.abs(test - ref).max()) < 1e-12 * scale, (nocc, xctype, orbital, grid)
+                    # the occupied orbitals one at a time
+                    with lib.temporary_env(rks_hess, D2RHO_PAIR_BYTES = 1):
+                        test = uks_contract_d2rho_dAdB_sparse(*args, with_orbital_response = orbital,
+                                                              with_grid_response = grid, occ_coeff_masked = c)
+                    assert float(cp.abs(test - ref).max()) < 1e-12 * scale, (nocc, xctype, orbital, grid)
 
 if __name__ == "__main__":
     print("Tests for UKS hessian with grid response")

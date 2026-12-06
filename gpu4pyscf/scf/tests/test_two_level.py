@@ -352,3 +352,31 @@ def test_two_level_reference_k(case, dtype, monkeypatch):
     # one build of the four-center K, at the first of the references
     assert mf.cycles >= 2 and len(calls) == 1
     assert abs(e - e_plain) < 2e-9
+
+@pytest.mark.parametrize('case', ['rks_wb97mv', 'uks_wb97mv', 'rks_wb97mv_smd', 'rks_pbe',
+                                  'rks_b3lyp_level_shift'])
+def test_two_level_unconfirmed(case):
+    # two_level_confirm = False: one evaluation of the model, the density of
+    # the micro cycles after it (the one the second evaluation would have
+    # tested: its energy and its gradient are those of the confirmed SCF) and
+    # the energy predicted for it. A level shift keeps the confirmation.
+    charge, spin, method = CASES[case]
+    mol = _mol(charge, spin)
+    e, g, cycles = [], [], []
+    for confirm in (True, False):
+        mf = method(mol)
+        mf.conv_tol = 1e-10
+        mf.two_level = True
+        mf.two_level_confirm = confirm
+        e.append(mf.kernel())
+        assert mf.converged
+        cycles.append(mf.cycles)
+        g.append(cp.asnumpy(mf.Gradients().kernel()))
+        if not confirm:
+            # the model's energy at the density returned
+            e_model = mf.energy_tot()
+    assert cycles[0] >= 2
+    assert cycles[1] == (cycles[0] if 'level_shift' in case else 1)
+    assert abs(e[1] - e[0]) < 5e-8
+    assert abs(e_model - e[0]) < 2e-9
+    assert abs(g[1] - g[0]).max() < 2e-6
