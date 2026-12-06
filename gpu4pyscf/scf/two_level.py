@@ -55,6 +55,17 @@ two_level_sgx_ref_level (off by default: an approximation) only the first
 reference builds the model's K, and the later ones take its change from the
 seminumerical K on that SGX grid, in the same form.
 
+With two_level_confirm = False (an approximation of the energy, for the steps
+of a geometry optimization) the SCF ends where the micro cycles after a
+reference converge, at their density, with the energy predicted for it: the
+evaluation of the model at that density, which gives the model's own energy
+and tests its orbital gradient, is left out, so that an SCF takes one
+evaluation of the model where it takes two. The orbitals are those the
+evaluation would have tested (the result of the SCF whenever that test
+passes); the predicted energy is off at second order in the change of the
+density since the reference. Where the energy changed by more than
+UNCONFIRMED_DE (1e-4 Eh) since the reference, the evaluation is kept.
+
 The first reference is taken once the cheap model is converged to
 two_level_conv_tol (1e-5), and the DIIS history goes on across the
 references (the constant V[D_ref] - V_cheap[D_ref] is added to its Fock
@@ -106,6 +117,15 @@ MICRO_LEFT = .5
 # that of orbital-energy denominators no smaller than the gap), is below
 # conv_tol. False: only by the energy predicted for that density.
 SECOND_ORDER_TEST = True
+# two_level_confirm = False leaves out the evaluation of the model at the
+# density of converged micro cycles only where the energy predicted for that
+# density is within this of the reference's (Eh): the predicted energy is off
+# by the difference of the two models at second order in the change of the
+# density, a fraction of this change of the energy (CH3O + CH3OH, UKS
+# wB97M-V/def2-TZVPD, the 37 SCFs of a saddle-point search: changes of 8e-8
+# to 5e-5 Eh, predictions off by 6e-13 to 3e-8 Eh, at most 6e-4 of the
+# change; every one of those densities passed the test of its evaluation).
+UNCONFIRMED_DE = 1e-4
 
 
 def _energy_left(norm_gorb, mo_energy, mo_occ):
@@ -601,6 +621,9 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
     e_tot = 0
     ncheap = 0
     kref = {}
+    # whether the density of converged micro cycles is tested with an
+    # evaluation of the model (the orbitals of a level shift come from one)
+    confirm = mf.two_level_confirm or bool(mf.level_shift)
     # a reference builds J or K, not only the XC terms
     costly_reference = SECOND_ORDER_TEST and _cheap_parts(mf, cheap) is not None
     # after the first reference, the change of K from a seminumerical K
@@ -657,6 +680,7 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
             mf_diis = None
         dv_last = None
         e_micro = e_tot
+        micro_conv = False
         vhf = _tagged(asarray(vx) + dv, vx)
         for micro in range(mf.two_level_micro_cycles):
             if ncycle >= mf.max_cycle:
@@ -681,14 +705,28 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
             log.debug('  micro %d  E(predicted)= %.15g  delta_E= %4.3g  |g|= %4.3g',
                       micro+1, e_micro, e_micro-e_last, g)
             if abs(e_micro-e_last) < conv_tol * MICRO_ETOL and g < conv_tol_grad * MICRO_GTOL:
-                if not costly_reference:
+                if not (costly_reference or not confirm):
+                    micro_conv = True
                     break
                 left = _energy_left(g, mo_energy, mo_occ)
                 if left == numpy.inf or left < conv_tol * MICRO_LEFT:
+                    micro_conv = True
                     break
         e_pred = e_micro
         vhf = None
         cput1 = log.timer('micro cycles of reference %d' % (cycle+1), *cput1)
+        if micro_conv and not confirm and abs(e_pred - e_tot) < UNCONFIRMED_DE:
+            # two_level_confirm = False: the density of these micro cycles
+            # with the energy predicted for it, without the evaluation of
+            # the model that would give its energy and test its gradient
+            e_tot = e_pred
+            scf_conv = True
+            log.info('two-level SCF: the density of the micro cycles, not confirmed by an '
+                     'evaluation of the model; E(predicted)= %.15g  |g|= %4.3g', e_tot, g)
+            if dump_chk:
+                mf.dump_chk({'mol': mol, 'mo_energy': mo_energy, 'mo_occ': mo_occ,
+                             'mo_coeff': mo_coeff, 'e_tot': e_tot})
+            break
     else:
         log.warn("SCF failed to converge")
 

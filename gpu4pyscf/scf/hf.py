@@ -1086,6 +1086,17 @@ class SCF(pyscf_lib.StreamObject):
     # costs an evaluation of the model more); each evaluation of the model then
     # builds its own J. None: the copy builds the model's J in every cycle.
     two_level_auxbasis       = getattr(__config__, 'scf_hf_SCF_two_level_auxbasis', None)
+    # False: the SCF ends at the density of the first micro cycles that converge
+    # (after one evaluation of the model), with the energy predicted for that
+    # density, without the evaluation of the model there that gives its own
+    # energy and tests its orbital gradient (kept where the energy changed by
+    # more than 1e-4 Eh since the reference). The orbitals are those that
+    # evaluation would test; the energy is off at second order in the change of
+    # the density since the reference (the 37 SCFs of a saddle-point search,
+    # CH3O + CH3OH, UKS wB97M-V/def2-TZVPD: 3e-8 Eh at most, 3e-10 Eh in the
+    # median). An approximation, for the steps of a geometry optimization; the
+    # SCF behind a Hessian or a reported energy should keep it on.
+    two_level_confirm        = getattr(__config__, 'scf_hf_SCF_two_level_confirm', True)
     conv_check          = hf_cpu.SCF.conv_check
     callback            = hf_cpu.SCF.callback
 
@@ -1097,7 +1108,7 @@ class SCF(pyscf_lib.StreamObject):
         'two_level', 'two_level_scf', 'two_level_grids_level', 'two_level_nlcgrids_level',
         'two_level_conv_tol', 'two_level_micro_cycles', 'two_level_sgx_level',
         'two_level_sgx_dtype', 'two_level_auxbasis', 'two_level_sgx_ref_level',
-        'two_level_sgx_ref_dtype',
+        'two_level_sgx_ref_dtype', 'two_level_confirm',
         'mol', 'chkfile', 'mo_energy', 'mo_coeff', 'mo_occ',
         'e_tot', 'converged', 'cycles', 'scf_summary',
         'disp', 'disp_with_3body',
@@ -1217,6 +1228,8 @@ class SCF(pyscf_lib.StreamObject):
                      else 'a basis')
             log.info('two_level_sgx_ref_level = %s  two_level_sgx_ref_dtype = %s',
                      self.two_level_sgx_ref_level, self.two_level_sgx_ref_dtype)
+            if not self.two_level_confirm:
+                log.info('two_level_confirm = %s', self.two_level_confirm)
         if self.chkfile:
             log.info('chkfile to save SCF result = %s', self.chkfile)
         return self
