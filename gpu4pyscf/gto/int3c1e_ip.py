@@ -18,7 +18,7 @@ import numpy as np
 from pyscf import lib
 from pyscf.gto import ATOM_OF
 from pyscf.lib import c_null_ptr
-from gpu4pyscf.lib.cupy_helper import load_library, cart2sph, get_avail_mem
+from gpu4pyscf.lib.cupy_helper import load_library, cart2sph, get_avail_mem, launch_with_pool_released
 from gpu4pyscf.gto.int3c1e import VHFOpt
 
 libgint = load_library('libgint')
@@ -86,7 +86,7 @@ def get_int3c1e_ip(mol, grids, charge_exponents, intopt):
                 charge_exponents_pointer = exponents_slice.data.ptr
 
             grids_slice = grids[p0:p1, :]
-            err = libgint.GINTfill_int3c1e_ip(
+            err = launch_with_pool_released(libgint.GINTfill_int3c1e_ip,
                 ctypes.cast(stream.ptr, ctypes.c_void_p),
                 intopt.bpcache,
                 ctypes.cast(grids_slice.data.ptr, ctypes.c_void_p),
@@ -174,7 +174,7 @@ def get_int3c1e_ip1_charge_contracted(mol, grids, charge_exponents, charges, int
 
         int1e_angular_slice = cp.zeros([3, j1-j0, i1-i0], order='C')
 
-        err = libgint.GINTfill_int3c1e_ip1_charge_contracted(
+        err = launch_with_pool_released(libgint.GINTfill_int3c1e_ip1_charge_contracted,
             ctypes.cast(stream.ptr, ctypes.c_void_p),
             intopt.bpcache,
             ctypes.cast(grids.data.ptr, ctypes.c_void_p),
@@ -244,7 +244,7 @@ def get_int3c1e_ip1_density_contracted(mol, grids, charge_exponents, dm, intopt)
         if charge_exponents is not None:
             charge_exponents_pointer = charge_exponents.data.ptr
 
-        err = libgint.GINTfill_int3c1e_ip1_density_contracted(
+        err = launch_with_pool_released(libgint.GINTfill_int3c1e_ip1_density_contracted,
             ctypes.cast(stream.ptr, ctypes.c_void_p),
             intopt.bpcache,
             ctypes.cast(grids.data.ptr, ctypes.c_void_p),
@@ -340,7 +340,7 @@ def get_int3c1e_ip2_density_contracted(mol, grids, charge_exponents, dm, intopt)
             # n_pair_sum_per_thread = nao_cart # or larger number gaurantees one thread processes one grid and all pairs of the same type
             n_pair_sum_per_thread = nao_cart
 
-            err = libgint.GINTfill_int3c1e_ip2_density_contracted(
+            err = launch_with_pool_released(libgint.GINTfill_int3c1e_ip2_density_contracted,
                 ctypes.cast(stream.ptr, ctypes.c_void_p),
                 intopt.bpcache,
                 ctypes.cast(grids_slice.data.ptr, ctypes.c_void_p),
@@ -415,7 +415,7 @@ def get_int3c1e_ip2_charge_contracted(mol, grids, charge_exponents, charges, gri
 
         int1e_angular_slice = cp.zeros([n_atom, 3, j1-j0, i1-i0], order='C')
 
-        err = libgint.GINTfill_int3c1e_ip2_charge_contracted(
+        err = launch_with_pool_released(libgint.GINTfill_int3c1e_ip2_charge_contracted,
             ctypes.cast(stream.ptr, ctypes.c_void_p),
             intopt.bpcache,
             ctypes.cast(grids.data.ptr, ctypes.c_void_p),

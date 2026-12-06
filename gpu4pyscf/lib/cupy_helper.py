@@ -81,6 +81,30 @@ def get_avail_mem(exclude_memory_pool=False):
     mem_avail = cupy.cuda.runtime.memGetInfo()[0]
     return mem_avail + total_mem - used_mem
 
+def launch_with_pool_released(kernel, *args):
+    '''err = kernel(*args) for a compiled kernel that returns an error code; if it
+    fails, once more after the unused blocks of CuPy's memory pool have gone back to
+    the device.
+
+    A kernel takes device memory of its own when it is launched: its stack, for every
+    thread the device can run at once (hundreds of MB for the kernels of derivative
+    integrals), and that comes from the device, not from the pool. When the pool keeps
+    most of what the device has left in blocks it no longer uses, the launch fails
+    with "out of memory" although the job has the memory (the SMD Hessian of an
+    11-atom radical with 1.2 GB free lost its last term that way, after six minutes).
+
+    Only for kernels that have written nothing when their launch fails: one launch
+    per call.
+    '''
+    err = kernel(*args)
+    if err != 0:
+        cupy.get_default_memory_pool().free_all_blocks()
+        err = kernel(*args)
+        if err == 0:
+            sys.stderr.write('(launched again after the unused blocks of the memory pool went back to the '
+                             'device: done)\n')
+    return err
+
 def concatenate(array_list):
     ''' Concatenate axis=0 only
     '''
