@@ -221,6 +221,15 @@ class KnownValues(unittest.TestCase):
                 self.assertLess(float(abs(va - ref[0]).max()), 1e-11 * scale)
                 self.assertLess(float(abs(vb - ref[1]).max()), 1e-11 * scale)
 
+            # in the MO form with one trial density at a time in a block of grid points (a device with
+            # little free memory, hessian.rks._response_batch_words)
+            with lib.temporary_env(rks_gpu, _FXC_MO_GEMMS=dict.fromkeys(rks_gpu._FXC_MO_GEMMS, (0, 1)),
+                                   _response_batch_words=lambda: 1):
+                va, vb = uks_gpu.nr_uks_fxc_mo(ni, mol1, mf.grids, mf.xc, None, dm1, mo_coeff, mo_occ,
+                                               0, 1, rho0, vxc, fxc)
+            self.assertLess(float(abs(va - ref[0]).max()), 1e-11 * scale)
+            self.assertLess(float(abs(vb - ref[1]).max()), 1e-11 * scale)
+
             # the same through the response function of the CPHF equations
             res = []
             for mo_form in (True, False):

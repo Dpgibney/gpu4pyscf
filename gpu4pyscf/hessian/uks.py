@@ -25,13 +25,16 @@ from pyscf import lib
 from gpu4pyscf.hessian import rhf as rhf_hess
 from gpu4pyscf.hessian import uhf as uhf_hess
 from gpu4pyscf.hessian.rhf import _ao2mo
-from gpu4pyscf.hessian.rks import get_dweight_dA, get_d2weight_dAdB, get_d2mu_dr2, get_d3mu_dr3
+from gpu4pyscf.hessian.rks import get_dweight_dA, contract_d2weight_dAdB, get_d2mu_dr2, get_d3mu_dr3
 from gpu4pyscf.hessian.rks import (_get_enlc_deriv2, _get_vnlc_deriv1, nr_rks_fnlc_mo, get_nlc_response_ground_state,
                                    _gen_vind_keeping_nlc_ground_state, _gen_vind_cheap, _hess_elec_sharing_nlc,
                                    _CheapResponse, _nlc_response_scf, _fxc_mo_add_block)
 from gpu4pyscf.hessian.rks import (MIN_BLK_SIZE, _block_ao_subset, _d1_dot_pair, _d1d2_dot_gemm,
                                    _add_d1d2_, _dR_rho1_sub_blocks, _dR_rho1_terms, _atom_sums,
-                                   _contract_rho1_fxc_rows, _dR_rho1_atoms, _add_atom_rows_)
+                                   _contract_rho1_fxc_rows, _dR_rho1_atoms, _add_atom_rows_,
+                                   _ao_from_derivatives, _drho_dA_atom_sums, _grid_response_blocks,
+                                   _occ_coeff_of_density, _d2rho_pair_terms, _add_d2rho_pairs_,
+                                   _add_d2rho_tau_grid_response_, D2RHO_PAIR_UNITS)
 from gpu4pyscf.grad import rhf as rhf_grad
 from gpu4pyscf.grad import rks as rks_grad
 from gpu4pyscf.dft import numint
@@ -623,18 +626,18 @@ def _get_vxc_deriv2(hessobj, mo_coeff, mo_occ, max_memory):
 
 def get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos = None, i_atom_of_grids = None,
                        mu = None, dmu_dr = None, d2mu_dr2 = None,
-                       with_orbital_response = True, with_grid_response = True):
+                       with_orbital_response = True, with_grid_response = True, ao = None):
+    '''hessian.rks.get_drho_dA_sparse for the densities of the two spins, [natm,3,2,ncomp,ngrids].
+    ao: the AO values and derivatives of the block that mu, dmu_dr and d2mu_dr2 are taken from,
+    (nd, nao, ngrids) in the order of eval_ao, if at hand (it saves a copy of them).'''
     if xctype == "LDA":
         with_nablarho = False
-        with_tau = False
         n_component = 1
     elif xctype == "GGA":
         with_nablarho = True
-        with_tau = False
         n_component = 4
     elif xctype == "MGGA":
         with_nablarho = True
-        with_tau = True
         n_component = 5
     else:
         raise NotImplementedError(f"Unrecognized xctype = {xctype}")
@@ -645,60 +648,39 @@ def get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos = None, i_
     ngrids = mu.shape[1]
     assert mu.shape == (nao, ngrids)
     assert dmu_dr is not None and dmu_dr.shape == (3, nao, ngrids)
-    if with_nablarho or with_tau:
+    if with_nablarho:
         assert d2mu_dr2 is not None and d2mu_dr2.shape == (3, 3, nao, ngrids)
 
     if with_orbital_response:
         assert masked_i_atom_of_aos is not None
-        masked_i_atom_of_aos = cupy.asarray(masked_i_atom_of_aos, dtype = numpy.int32)
         assert masked_i_atom_of_aos.shape == (nao,)
     if with_grid_response:
         assert i_atom_of_grids is not None
         i_atom_of_grids = int(i_atom_of_grids)
         assert 0 <= i_atom_of_grids and i_atom_of_grids < natm
 
-    dm_dmT = dm0_masked + dm0_masked.transpose(0,2,1)
-    dm_dot_mu_and_nu = dm_dmT @ mu
-    if with_nablarho:
-        dm_dot_dmu_and_dnu = contract('djg,uij->udig', dmu_dr, dm_dmT)
-
     assert with_orbital_response or with_grid_response, "Why are you calling this function?"
+
+    if ao is None:
+        ao = _ao_from_derivatives(mu, dmu_dr, d2mu_dr2 if with_nablarho else None)
+    assert ao.shape[1:] == (nao, ngrids)
 
     drho_dA_orbital_response = None
     if with_orbital_response:
-        drho_dA_orbital_response = cupy.zeros([natm, 3, 2, n_component, ngrids])
+        drho_dA_orbital_response = cupy.empty([natm, 3, 2, n_component, ngrids])
     drho_dA_grid_response = None
     if with_grid_response:
         drho_dA_grid_response = cupy.zeros([natm, 3, 2, n_component, ngrids])
-
-    rho_response = contract("dig,uig->duig", dmu_dr, dm_dot_mu_and_nu)
-    if with_orbital_response:
-        cupy.add.at(drho_dA_orbital_response[:, :, :, 0, :], masked_i_atom_of_aos, rho_response.transpose(2,0,1,3))
-    if with_grid_response:
-        rho_response = cupy.einsum('duig->dug', rho_response)
-        drho_dA_grid_response[i_atom_of_grids, :, :, 0, :] = rho_response
-    del rho_response
-
-    if with_nablarho:
-        nablarho_response = contract("dDig,uig->duDig", d2mu_dr2, dm_dot_mu_and_nu)
-        nablarho_response += contract('dig,uDig->duDig', dmu_dr, dm_dot_dmu_and_dnu)
+    for s in range(2):
+        # the terms of each AO summed over the AOs of each atom (_drho_dA_atom_sums)
         if with_orbital_response:
-            cupy.add.at(drho_dA_orbital_response[:, :, :, 1:4, :], masked_i_atom_of_aos, nablarho_response.transpose(3,0,1,2,4))
+            sums = _drho_dA_atom_sums(ao, dm0_masked[s], n_component, natm, masked_i_atom_of_aos)
+            cupy.negative(sums, out=drho_dA_orbital_response[:, :, s])
+        else:
+            sums = _drho_dA_atom_sums(ao, dm0_masked[s], n_component, 1, None)
         if with_grid_response:
-            nablarho_response = cupy.einsum('duDig->duDg', nablarho_response)
-            drho_dA_grid_response[i_atom_of_grids, :, :, 1:4, :] = nablarho_response
-        del nablarho_response
-
-    if with_tau:
-        tau_response = 0.5 * contract('dDig,uDig->duig', d2mu_dr2, dm_dot_dmu_and_dnu)
-        if with_orbital_response:
-            cupy.add.at(drho_dA_orbital_response[:, :, :, 4, :], masked_i_atom_of_aos, tau_response.transpose(2,0,1,3))
-        if with_grid_response:
-            tau_response = cupy.einsum('duig->dug', tau_response)
-            drho_dA_grid_response[i_atom_of_grids, :, :, 4, :] = tau_response
-        del tau_response
-
-    drho_dA_orbital_response *= -1
+            drho_dA_grid_response[i_atom_of_grids, :, s] = sums.sum(axis=0)
+    sums = None
 
     if xctype == "LDA":
         if drho_dA_orbital_response is not None:
@@ -710,9 +692,14 @@ def get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos = None, i_
 def contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos = None, i_atom_of_grids = None,
                                mu = None, dmu_dr = None, d2mu_dr2 = None, d3mu_dr3 = None,
                                weight_depsilon_drho = None, weight_depsilon_dnablarho = None, weight_depsilon_dtau = None,
-                               with_orbital_response = True, with_grid_response = True):
+                               with_orbital_response = True, with_grid_response = True,
+                               occ_coeff_masked = None):
     """
         This function is the unrestricted version of gpu4pyscf.hessian.rks.contract_d2rho_dAdB_sparse().
+
+        occ_coeff_masked: for each spin, C [nao,nocc] with C C^T = dm0_masked of that spin
+        (rks._occ_coeff_of_density, the rows of the AOs here); as there, the terms whose two
+        derivatives act on the two AOs of the density then come from rks._d2rho_pair_terms.
     """
     if xctype == "LDA":
         with_nablarho = False
@@ -755,6 +742,14 @@ def contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos = 
     dm_dot_mu = dm_dmT @ mu
     dm_dot_dmudr = contract("uij,djg->udig", dm_dmT, dmu_dr)
 
+    pairs = None
+    if occ_coeff_masked is not None and (with_orbital_response or (with_grid_response and with_tau)):
+        pairs = _d2rho_pair_terms(
+            occ_coeff_masked, masked_i_atom_of_aos, dmu_dr, d2mu_dr2,
+            weight_depsilon_drho if with_orbital_response else None,
+            weight_depsilon_dnablarho if with_orbital_response and with_nablarho else None,
+            weight_depsilon_dtau if with_tau else None)
+
     d2e_ii_AA_ao_uncontracted = 0
     d2V = 0
     d2e_ji_AB_ao_uncontracted = 0
@@ -771,7 +766,7 @@ def contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos = 
 
     # dmu/dA * dnu/dB
     dmudr_wv = contract("dig,ug->udig", dmu_dr, weight_depsilon_drho)
-    if with_orbital_response:
+    if with_orbital_response and pairs is None:
         d2rhodAdB = contract("dig,uDjg->udDij", dmu_dr, dmudr_wv)
         d2V += d2rhodAdB
         del d2rhodAdB
@@ -793,10 +788,11 @@ def contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos = 
         d2mudr2_wv = contract("dxig,uxg->udig", d2mu_dr2, weight_depsilon_dnablarho)
         if with_orbital_response:
             d2e_ii_AA_ao_uncontracted += d2nablarhodAdG
-            # d2mu/(dr dA) * dnu/dB, A orbital, B orbital
-            d2mudr2_dnudr_wv = contract("udig,Djg->udDij", d2mudr2_wv, dmu_dr)
-            d2V += d2mudr2_dnudr_wv + d2mudr2_dnudr_wv.transpose(0,2,1,4,3)
-            del d2mudr2_dnudr_wv
+            if pairs is None:
+                # d2mu/(dr dA) * dnu/dB, A orbital, B orbital
+                d2mudr2_dnudr_wv = contract("udig,Djg->udDij", d2mudr2_wv, dmu_dr)
+                d2V += d2mudr2_dnudr_wv + d2mudr2_dnudr_wv.transpose(0,2,1,4,3)
+                del d2mudr2_dnudr_wv
         if with_grid_response:
             # d2mu/(dr dA) * dnu/dB, A orbital, B grid
             d2nablarhodAdG += contract("udig,uDig->dDi", d2mudr2_wv, dm_dot_dmudr)
@@ -814,14 +810,18 @@ def contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos = 
         d2taudAdG = 0.5 * contract("dDxig,xig->dDi", d3mu_dr3, dm_dmudr_wv)
         del dm_dmudr_wv
         # d2mu/(dA dr) * d2nu/(dB dr)
-        d2mudr2_wv = contract("dxig,ug->udxig", d2mu_dr2, weight_depsilon_dtau)
-        d2mudAdr_d2nudBdr_wv = 0.5 * contract("dxig,uDxjg->udDij", d2mu_dr2, d2mudr2_wv)
-        del d2mudr2_wv
+        d2mudAdr_d2nudBdr_wv = None
+        if pairs is None:
+            d2mudr2_wv = contract("dxig,ug->udxig", d2mu_dr2, weight_depsilon_dtau)
+            d2mudAdr_d2nudBdr_wv = 0.5 * contract("dxig,uDxjg->udDij", d2mu_dr2, d2mudr2_wv)
+            del d2mudr2_wv
         if with_orbital_response:
             d2e_ii_AA_ao_uncontracted += d2taudAdG
-            d2V += d2mudAdr_d2nudBdr_wv
+            if pairs is None:
+                d2V += d2mudAdr_d2nudBdr_wv
         if with_grid_response:
-            d2taudAdG += contract("udDij,uij->dDi", d2mudAdr_d2nudBdr_wv, dm_dmT)
+            if pairs is None:
+                d2taudAdG += contract("udDij,uij->dDi", d2mudAdr_d2nudBdr_wv, dm_dmT)
             d2e_ji_AB_ao_uncontracted += d2taudAdG
         del d2mudAdr_d2nudBdr_wv
         del d2taudAdG
@@ -837,9 +837,12 @@ def contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos = 
             d2e[i_atom, i_atom, :, :] += d2e_ii_AA[i_atom, :, :]
         del d2e_ii_AA
 
-        d2V = contract("udDij,uij->dDij", d2V, dm_dmT)
-        d2V = d2V.transpose(2,3,0,1)
-        cupy.add.at(d2e, (masked_i_atom_of_aos[:, None], masked_i_atom_of_aos[None, :], slice(None), slice(None)), d2V)
+        if pairs is None:
+            d2V = contract("udDij,uij->dDij", d2V, dm_dmT)
+            d2V = d2V.transpose(2,3,0,1)
+            cupy.add.at(d2e, (masked_i_atom_of_aos[:, None], masked_i_atom_of_aos[None, :], slice(None), slice(None)), d2V)
+        else:
+            _add_d2rho_pairs_(d2e, pairs)
 
     if with_grid_response:
         d2e[i_atom_of_grids, i_atom_of_grids, :, :] += cupy.einsum("dDi->dD", d2e_ji_AB_ao_uncontracted)
@@ -848,6 +851,8 @@ def contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos = 
         d2e_ji_AB_ao_uncontracted = d2e_ji_AB_ao_uncontracted.transpose(2,0,1)
         cupy.add.at(d2e_ji_AB, masked_i_atom_of_aos, d2e_ji_AB_ao_uncontracted)
         del d2e_ji_AB_ao_uncontracted
+        if pairs is not None and pairs[2] is not None:
+            _add_d2rho_tau_grid_response_(d2e, d2e_ji_AB, pairs, i_atom_of_grids)
         # Why is there a transpose for this equation? Because we're using j index at where it supposes to be i.
         d2e[i_atom_of_grids, :, :, :] -= d2e_ji_AB.transpose(0,2,1)
         d2e[:, i_atom_of_grids, :, :] -= d2e_ji_AB
@@ -886,6 +891,8 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
     dm0 = mf.make_rdm1(mo_coeff, mo_occ)
     assert dm0.ndim == 3 and dm0.shape[0] == 2
     dm0_sorted = opt.sort_orbitals(dm0, axis=[1,2])
+    # the occupied orbitals of the two densities, for contract_d2rho_dAdB_sparse
+    occ_sorted = [opt.sort_orbitals(_occ_coeff_of_density(c, o), axis=[0]) for c, o in zip(mo_coeff, mo_occ)]
     dm_mask_buf = cupy.empty(2 * nao * nao)
     dm0 = None
 
@@ -918,14 +925,14 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
             epsilon = exc * (rhoa + rhob)
             del rhoa, rhob, exc
 
-            d2w_dAdB = get_d2weight_dAdB(_sorted_mol, grids, (g0,g1))
-            d2e += contract("ABdDg,g->ABdD", d2w_dAdB, epsilon)
-            del d2w_dAdB, epsilon
+            d2e += contract_d2weight_dAdB(_sorted_mol, grids, (g0,g1), epsilon)
+            del epsilon
             g0 = g1
         assert g1 == ngrids
 
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 2):
+        for ao, idx, weight, _ in _grid_response_blocks(
+                ni.block_loop(_sorted_mol, grids, nao, deriv = 2), natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -954,7 +961,7 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
             masked_i_atom_of_aos = i_atom_of_aos[idx]
 
             drho_dA_orbital_response, drho_dA_grid_response = \
-                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr)
+                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr, ao = ao)
             drho_dA_full_response = drho_dA_orbital_response + drho_dA_grid_response
             del drho_dA_orbital_response, drho_dA_grid_response
 
@@ -979,7 +986,8 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
             d2e += contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids,
                                               mu, dmu_dr, d2mu_dr2, None,
-                                              depsilon_drho * weight)
+                                              depsilon_drho * weight,
+                                              occ_coeff_masked = [c[idx] for c in occ_sorted])
 
             g0 = g1
         assert g1 == ngrids
@@ -1003,14 +1011,14 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
             epsilon = exc * (rhoa[0, :] + rhob[0, :])
             del rhoa, rhob, exc
 
-            d2w_dAdB = get_d2weight_dAdB(_sorted_mol, grids, (g0,g1))
-            d2e += contract("ABdDg,g->ABdD", d2w_dAdB, epsilon)
-            del d2w_dAdB, epsilon
+            d2e += contract_d2weight_dAdB(_sorted_mol, grids, (g0,g1), epsilon)
+            del epsilon
             g0 = g1
         assert g1 == ngrids
 
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 3):
+        for ao, idx, weight, _ in _grid_response_blocks(
+                ni.block_loop(_sorted_mol, grids, nao, deriv = 3), natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -1041,7 +1049,7 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
             masked_i_atom_of_aos = i_atom_of_aos[idx]
 
             drho_dA_orbital_response, drho_dA_grid_response = \
-                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr, d2mu_dr2)
+                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr, d2mu_dr2, ao = ao)
             drho_dA_full_response = drho_dA_orbital_response + drho_dA_grid_response
             del drho_dA_orbital_response, drho_dA_grid_response
 
@@ -1070,7 +1078,8 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
             d2e += contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids,
                                               mu, dmu_dr, d2mu_dr2, d3mu_dr3,
-                                              depsilon_drho * weight, depsilon_dnablarho * weight)
+                                              depsilon_drho * weight, depsilon_dnablarho * weight,
+                                              occ_coeff_masked = [c[idx] for c in occ_sorted])
 
             g0 = g1
         assert g1 == ngrids
@@ -1094,14 +1103,14 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
             epsilon = exc * (rhoa[0, :] + rhob[0, :])
             del rhoa, rhob, exc
 
-            d2w_dAdB = get_d2weight_dAdB(_sorted_mol, grids, (g0,g1))
-            d2e += contract("ABdDg,g->ABdD", d2w_dAdB, epsilon)
-            del d2w_dAdB, epsilon
+            d2e += contract_d2weight_dAdB(_sorted_mol, grids, (g0,g1), epsilon)
+            del epsilon
             g0 = g1
         assert g1 == ngrids
 
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 3):
+        for ao, idx, weight, _ in _grid_response_blocks(
+                ni.block_loop(_sorted_mol, grids, nao, deriv = 3), natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -1133,7 +1142,7 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
             masked_i_atom_of_aos = i_atom_of_aos[idx]
 
             drho_dA_orbital_response, drho_dA_grid_response = \
-                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr, d2mu_dr2)
+                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr, d2mu_dr2, ao = ao)
             drho_dA_full_response = drho_dA_orbital_response + drho_dA_grid_response
             del drho_dA_orbital_response, drho_dA_grid_response
 
@@ -1166,7 +1175,8 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
             d2e += contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids,
                                               mu, dmu_dr, d2mu_dr2, d3mu_dr3,
-                                              depsilon_drho * weight, depsilon_dnablarho * weight, depsilon_dtau * weight)
+                                              depsilon_drho * weight, depsilon_dnablarho * weight, depsilon_dtau * weight,
+                                              occ_coeff_masked = [c[idx] for c in occ_sorted])
 
             g0 = g1
         assert g1 == ngrids
@@ -1474,7 +1484,8 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
     if xctype == 'LDA':
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 1):
+        for ao, idx, weight, _ in _grid_response_blocks(
+                ni.block_loop(_sorted_mol, grids, nao, deriv = 1), natm, 100, 200):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -1511,7 +1522,7 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
             masked_i_atom_of_aos = i_atom_of_aos[idx]
 
             drho_dA_orbital_response, drho_dA_grid_response = \
-                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr)
+                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr, ao = ao)
             drho_dA_full_response = drho_dA_orbital_response + drho_dA_grid_response
             del drho_dA_orbital_response, drho_dA_grid_response
 
@@ -1560,7 +1571,8 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
     elif xctype == 'GGA':
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 2):
+        for ao, idx, weight, _ in _grid_response_blocks(
+                ni.block_loop(_sorted_mol, grids, nao, deriv = 2), natm, 100, 200):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -1598,7 +1610,7 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
             masked_i_atom_of_aos = i_atom_of_aos[idx]
 
             drho_dA_orbital_response, drho_dA_grid_response = \
-                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr, d2mu_dr2)
+                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr, d2mu_dr2, ao = ao)
             drho_dA_full_response = drho_dA_orbital_response + drho_dA_grid_response
             del drho_dA_orbital_response, drho_dA_grid_response
 
@@ -1682,7 +1694,8 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
     elif xctype == 'MGGA':
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 2):
+        for ao, idx, weight, _ in _grid_response_blocks(
+                ni.block_loop(_sorted_mol, grids, nao, deriv = 2), natm, 100, 200):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -1721,7 +1734,7 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
             masked_i_atom_of_aos = i_atom_of_aos[idx]
 
             drho_dA_orbital_response, drho_dA_grid_response = \
-                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr, d2mu_dr2)
+                get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, i_atom_of_grids, mu, dmu_dr, d2mu_dr2, ao = ao)
             drho_dA_full_response = drho_dA_orbital_response + drho_dA_grid_response
             del drho_dA_orbital_response, drho_dA_grid_response
 
