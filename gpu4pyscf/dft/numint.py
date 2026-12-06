@@ -196,7 +196,6 @@ def _eval_rho2(ao, cpos, xctype, with_lapl=False, buf=None, rho=None):
 
     nmo = cpos.shape[1]
     buf_in = buf
-    buf = ndarray((nvar,nmo,ngrids), dtype=cpos.dtype, buffer=buf)
     if rho is None:
         if xctype == 'LDA' or xctype == 'HF':
             rho = cupy.empty((ngrids))
@@ -204,6 +203,11 @@ def _eval_rho2(ao, cpos, xctype, with_lapl=False, buf=None, rho=None):
             rho = cupy.empty((4,ngrids))
         else:   ## meta-GGA
             rho = cupy.empty((5,ngrids))
+    if nmo == 0 and not (xctype in ('GGA', 'NLC') and ao.flags.c_contiguous):
+        # no electrons of this spin (_eval_rho2_gga has this case itself)
+        rho[:] = 0
+        return rho
+    buf = ndarray((nvar,nmo,ngrids), dtype=cpos.dtype, buffer=buf)
 
     if xctype == 'LDA' or xctype == 'HF':
         c0 = cupy.dot(cpos.T, ao, out=buf[0])
