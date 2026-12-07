@@ -189,6 +189,44 @@ ZX, ZY, ZZ = 6, 8, 9
 XXX, XXY, XXZ, XYY, XYZ, XZZ = 10, 11, 12, 13, 14, 15
 YYY, YYZ, YZZ, ZZZ = 16, 17, 18, 19
 
+# The labels of the progress lines (lib.logger.Progress) of the loops over the
+# grid, by the short names that _blocks takes
+_PROGRESS_LABELS = {
+    # without grid_response
+    'xc2 diag': 'XC second derivatives, diagonal terms',
+    'xc2 pair': 'XC second derivatives, pair terms',
+    'xc1': 'XC Fock matrix derivatives',
+    # with grid_response: the term of the weights' second derivatives, then all others
+    'xc2 weights': 'XC second derivatives, the weights of the grid',
+    'xc2 grid': 'XC second derivatives (with grid response)',
+    'xc1 grid': 'XC Fock matrix derivatives (with grid response)',
+    'nlc2 rho': 'VV10 second derivatives, the density',
+    'nlc2 drho': 'VV10 second derivatives, density derivatives',
+    'nlc2 grid': 'VV10 second derivatives, grid response',
+    'nlc1 rho': 'VV10 Fock matrix derivatives, the density',
+    'nlc1 drho': 'VV10 Fock matrix derivatives, density derivatives',
+    'nlc1 v': 'VV10 Fock matrix derivatives, potentials',
+    'nlc1 grid': 'VV10 Fock matrix derivatives, grid response',
+    # the kernels over the pairs of grid points, each one launch: a line when one ends
+    'nlc2 pairs': 'VV10 second derivatives, pairs of grid points (%s)',
+    'nlc1 pairs': 'VV10 Fock matrix derivatives, pairs of grid points (%s)',
+}
+
+def _blocks(rec, name, ni, mol, grids, *args, **kwargs):
+    '''The blocks of ni.block_loop(mol, grids, ...), counted for the progress
+    lines of the step _PROGRESS_LABELS[name] (written with rec.verbose >= 4
+    once the loop has run for lib.logger.PROGRESS_AFTER seconds)'''
+    grid_range = kwargs.get('grid_range')
+    if grid_range is None:
+        total = grids.coords.shape[0]
+    else:
+        total = grid_range[1] - grid_range[0]
+    label = _PROGRESS_LABELS[name]
+    if num_devices > 1:
+        label += ' (device %d)' % cupy.cuda.device.get_device_id()
+    prog = logger.Progress(rec, label, total)
+    return prog.blocks(ni.block_loop(mol, grids, *args, **kwargs))
+
 def _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory):
     mol = hessobj.mol
     mf = hessobj.base
@@ -229,7 +267,7 @@ def _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory):
         ao_deriv = 2
         aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao,1*nocc))
         for ao, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc2 diag', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             blk_size = len(weight)
             nao_sub = len(mask)
             rho = cupy.ndarray((blk_size), memptr=rho_buf.data)
@@ -257,7 +295,7 @@ def _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory):
         aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao,2*nocc))
         buf = cupy.empty(MIN_BLK_SIZE * nao)
         for ao, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc2 diag', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             blk_size = len(weight)
             nao_sub = len(mask)
             rho = cupy.ndarray((ncomp, blk_size), memptr=rho_buf.data)
@@ -293,7 +331,7 @@ def _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory):
         ao_deriv = 3
         aow_buf = cupy.empty(MIN_BLK_SIZE * max(3 *nao,2*nocc))
         for ao, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc2 diag', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             blk_size = len(weight)
             nao_sub = len(mask)
             rho = cupy.ndarray((ncomp, blk_size), memptr=rho_buf.data)
@@ -702,8 +740,8 @@ def _get_vxc_deriv2_task(hessobj, grids, mo_coeff, mo_occ, max_memory, device_id
             ao_dm0_buf = cupy.empty(nao * MIN_BLK_SIZE)
 
             t1 = log.init_timer()
-            for ao_mask, mask, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
-                                                          grid_range=(grid_start, grid_end)):
+            for ao_mask, mask, weight, _ in _blocks(hessobj, 'xc2 pair', ni, _sorted_mol, grids, nao, ao_deriv, None,
+                                                    grid_range=(grid_start, grid_end)):
                 blk_size = len(weight)
                 order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
                 nao_sub = len(idx)
@@ -739,8 +777,8 @@ def _get_vxc_deriv2_task(hessobj, grids, mo_coeff, mo_occ, max_memory, device_id
             aow_buf = cupy.empty(max(3*nao,2*nocc)* MIN_BLK_SIZE)
             ao1_buf = cupy.empty(nd*nao*MIN_BLK_SIZE)
             ao_dm0_buf = cupy.empty(4 * nao * MIN_BLK_SIZE)
-            for ao_mask, mask, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
-                                                          grid_range=(grid_start, grid_end)):
+            for ao_mask, mask, weight, _ in _blocks(hessobj, 'xc2 pair', ni, _sorted_mol, grids, nao, ao_deriv, None,
+                                                    grid_range=(grid_start, grid_end)):
                 blk_size = len(weight)
                 order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
                 nao_sub = len(idx)
@@ -780,8 +818,8 @@ def _get_vxc_deriv2_task(hessobj, grids, mo_coeff, mo_occ, max_memory, device_id
             # the second derivatives d_k d_x AO for x = 0, 1, 2, for each k
             d2_comps = [cupy.asarray(c) for c in ((XX, XY, XZ), (YX, YY, YZ), (ZX, ZY, ZZ))]
 
-            for ao_mask, mask, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
-                                                          grid_range=(grid_start, grid_end)):
+            for ao_mask, mask, weight, _ in _blocks(hessobj, 'xc2 pair', ni, _sorted_mol, grids, nao, ao_deriv, None,
+                                                    grid_range=(grid_start, grid_end)):
                 blk_size = len(weight)
                 order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
                 nao_sub = len(idx)
@@ -1043,7 +1081,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
     ngrids_full = grids.coords.shape[0]
     rho_drho = cupy.empty([4, ngrids_full])
     g1 = 0
-    for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 1):
+    for ao, idx, weight, _ in _blocks(hessobj, 'nlc2 rho', ni, _sorted_mol, grids, nao, deriv = 1):
         g0, g1 = g1, g1 + weight.size
         dm0_masked = take_last2d(dm0_sorted, idx, out = dm_mask_buf)
         rho_drho[:, g0:g1] = numint.eval_rho(_sorted_mol, ao, dm0_masked, xctype = "NLC", hermi = 1)
@@ -1097,6 +1135,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
     C_i = cupy.empty(ngrids)
     E_i = cupy.empty(ngrids)
 
+    prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc2 pairs'] % 'kernels', 0)
     libgdft.VXC_vv10nlc_hess_eval_UWABCE(
         ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
@@ -1111,6 +1150,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
         ctypes.cast(kappa_i.data.ptr, ctypes.c_void_p),
         ctypes.c_int(ngrids)
     )
+    prog.done(always=True)
     del rho_weight_i
 
     f_rho_i = beta + E_i + rho_i * (dkappa_drho_i * U_i + domega_drho_i * W_i)
@@ -1133,7 +1173,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
         g0_full = 0
         g0_nonzero = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, deriv = 3), natm, 110, 150 + D2RHO_PAIR_UNITS):
+                _blocks(hessobj, 'nlc2 drho', ni, _sorted_mol, grids, deriv = 3), natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1_full = g0_full + weight.shape[0]
 
             ao = ao[:, :, rho_nonzero_mask[g0_full : g1_full]]
@@ -1187,6 +1227,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
         f_rho_A_i   = cupy.empty([natm, 3, ngrids], order = "C")
         f_gamma_A_i = cupy.empty([natm, 3, ngrids], order = "C")
 
+        prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc2 pairs'] % 'density derivatives', 0)
         libgdft.VXC_vv10nlc_hess_eval_f_t(
             ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(f_rho_A_i.data.ptr, ctypes.c_void_p),
@@ -1213,6 +1254,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
             ctypes.c_int(ngrids),
             ctypes.c_int(3 * natm),
         )
+        prog.done(always=True)
         _keep_nlc_f_t(shared, 'orbital', mo_coeff_shared, rho_nonzero_mask, f_rho_A_i, f_gamma_A_i)
 
         d2e += contract("Adg,BDg->ABdD",   drho_dA,   f_rho_A_i * grids_weights)
@@ -1236,6 +1278,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
         E_Bw_i = cupy.empty([natm, 3, ngrids], order = "C")
         U_Bw_i = cupy.empty([natm, 3, ngrids], order = "C")
         W_Bw_i = cupy.empty([natm, 3, ngrids], order = "C")
+        prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc2 pairs'] % 'weights', 0)
         libgdft.VXC_vv10nlc_hess_eval_EUW_with_weight1(
             ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(E_Bw_i.data.ptr, ctypes.c_void_p),
@@ -1249,6 +1292,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
             ctypes.c_int(ngrids),
             ctypes.c_int(natm * 3),
         )
+        prog.done(always=True)
 
         # Second half of E_{w,w}^{AB} in Eq 32
         d2e += contract("Adg,BDg->ABdD", grids_weights_1, E_Bw_i * rho_i)
@@ -1259,7 +1303,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
         g0_full = 0
         g0_nonzero = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, deriv = 2), natm, 100, 200):
+                _blocks(hessobj, 'nlc2 drho', ni, _sorted_mol, grids, deriv = 2), natm, 100, 200):
             g1_full = g0_full + weight.shape[0]
 
             ao = ao[:, :, rho_nonzero_mask[g0_full : g1_full]]
@@ -1348,6 +1392,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
         E_Bgr_i = cupy.empty([natm, 3, ngrids], order = "C")
         U_Bgr_i = cupy.empty([natm, 3, ngrids], order = "C")
         W_Bgr_i = cupy.empty([natm, 3, ngrids], order = "C")
+        prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc2 pairs'] % 'motion of the points', 0)
         libgdft.VXC_vv10nlc_hess_eval_EUW_grid_response_offdiagonal(
             ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(E_Bgr_i.data.ptr, ctypes.c_void_p),
@@ -1362,6 +1407,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
             ctypes.c_int(ngrids),
             ctypes.c_int(natm),
         )
+        prog.done(always=True)
         del rho_weight_i
         for i_atom in range(natm):
             g0, g1 = grid_offsets_of_atom[i_atom], grid_offsets_of_atom[i_atom + 1]
@@ -1404,7 +1450,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
         g0_full = 0
         g0_nonzero = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, deriv = 3), natm, 110, 150 + D2RHO_PAIR_UNITS):
+                _blocks(hessobj, 'nlc2 grid', ni, _sorted_mol, grids, deriv = 3), natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1_full = g0_full + weight.shape[0]
 
             ao = ao[:, :, rho_nonzero_mask[g0_full : g1_full]]
@@ -1449,6 +1495,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
         f_rho_A_i_full_response   = cupy.empty([natm, 3, ngrids], order = "C")
         f_gamma_A_i_full_response = cupy.empty([natm, 3, ngrids], order = "C")
 
+        prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc2 pairs'] % 'density derivatives', 0)
         libgdft.VXC_vv10nlc_hess_eval_f_t(
             ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(f_rho_A_i_full_response.data.ptr, ctypes.c_void_p),
@@ -1475,6 +1522,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
             ctypes.c_int(ngrids),
             ctypes.c_int(3 * natm),
         )
+        prog.done(always=True)
         _keep_nlc_f_t(shared, 'full', mo_coeff_shared, rho_nonzero_mask,
                       f_rho_A_i_full_response, f_gamma_A_i_full_response)
 
@@ -1487,6 +1535,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
         # E_{gr,gr}^{AB} in Eq 36
         rho_weight_i = rho_i * grids_weights
         D_B_i = cupy.empty([natm, 3, 3, ngrids], order = "C")
+        prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc2 pairs'] % 'motion of both points', 0)
         libgdft.VXC_vv10nlc_hess_eval_D_B_in_double_grid_response_offdiagonal(
             ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(D_B_i.data.ptr, ctypes.c_void_p),
@@ -1499,6 +1548,7 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, log = None):
             ctypes.c_int(ngrids),
             ctypes.c_int(natm),
         )
+        prog.done(always=True)
         del rho_weight_i
         for i_atom in range(natm):
             g0, g1 = grid_offsets_of_atom[i_atom], grid_offsets_of_atom[i_atom + 1]
@@ -1580,8 +1630,8 @@ def _get_vxc_deriv1_task(hessobj, grids, mo_coeff, mo_occ, max_memory, device_id
             mo_buf = cupy.empty(nd*nocc*MIN_BLK_SIZE)
             mow_buf = cupy.empty(3*nocc*MIN_BLK_SIZE)
             ao_dm0_buf = cupy.empty(nao * MIN_BLK_SIZE)
-            for ao, mask, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
-                                                     grid_range=(grid_start, grid_end)):
+            for ao, mask, weight, _ in _blocks(hessobj, 'xc1', ni, _sorted_mol, grids, nao, ao_deriv, None,
+                                               grid_range=(grid_start, grid_end)):
                 blk_size = len(weight)
                 order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
                 nao_sub = len(idx)
@@ -1631,8 +1681,8 @@ def _get_vxc_deriv1_task(hessobj, grids, mo_coeff, mo_occ, max_memory, device_id
             ao_dm0_buf = cupy.empty(4*nao * MIN_BLK_SIZE)
             dR_rho1_buf = cupy.empty(3* ncomp * MIN_BLK_SIZE)
 
-            for ao, mask, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
-                                                     grid_range=(grid_start, grid_end)):
+            for ao, mask, weight, _ in _blocks(hessobj, 'xc1', ni, _sorted_mol, grids, nao, ao_deriv, None,
+                                               grid_range=(grid_start, grid_end)):
                 blk_size = len(weight)
                 order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
                 nao_sub = len(idx)
@@ -1684,8 +1734,8 @@ def _get_vxc_deriv1_task(hessobj, grids, mo_coeff, mo_occ, max_memory, device_id
             mow_buf = cupy.empty(3*nocc*MIN_BLK_SIZE)
             ao_dm0_buf = cupy.empty(4*nao * MIN_BLK_SIZE)
             dR_rho1_buf = cupy.empty(3* ncomp * MIN_BLK_SIZE)
-            for ao, mask, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
-                                                     grid_range=(grid_start, grid_end)):
+            for ao, mask, weight, _ in _blocks(hessobj, 'xc1', ni, _sorted_mol, grids, nao, ao_deriv, None,
+                                               grid_range=(grid_start, grid_end)):
                 blk_size = len(weight)
                 order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
                 nao_sub = len(idx)
@@ -1846,7 +1896,7 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
     if xctype == 'LDA':
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 1), natm, 100, 200):
+                _blocks(hessobj, 'xc1 grid', ni, _sorted_mol, grids, nao, deriv = 1), natm, 100, 200):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -1921,7 +1971,7 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
     elif xctype == 'GGA':
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 2), natm, 100, 200):
+                _blocks(hessobj, 'xc1 grid', ni, _sorted_mol, grids, nao, deriv = 2), natm, 100, 200):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -2033,7 +2083,7 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
     elif xctype == 'MGGA':
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 2), natm, 100, 200):
+                _blocks(hessobj, 'xc1 grid', ni, _sorted_mol, grids, nao, deriv = 2), natm, 100, 200):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -2462,7 +2512,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
     ngrids_full = grids.coords.shape[0]
     rho_drho = cupy.empty([4, ngrids_full])
     g1 = 0
-    for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 1):
+    for ao, idx, weight, _ in _blocks(hessobj, 'nlc1 rho', ni, _sorted_mol, grids, nao, deriv = 1):
         g0, g1 = g1, g1 + weight.size
         dm0_masked = take_last2d(dm0_sorted, idx, out = dm_mask_buf)
         rho_drho[:, g0:g1] = numint.eval_rho(_sorted_mol, ao, dm0_masked, xctype = "NLC", hermi = 1)
@@ -2516,6 +2566,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
     C_i = cupy.empty(ngrids)
     E_i = cupy.empty(ngrids)
 
+    prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc1 pairs'] % 'kernels', 0)
     libgdft.VXC_vv10nlc_hess_eval_UWABCE(
         ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
@@ -2530,6 +2581,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
         ctypes.cast(kappa_i.data.ptr, ctypes.c_void_p),
         ctypes.c_int(ngrids)
     )
+    prog.done(always=True)
     del rho_weight_i
 
     f_rho_i = beta + E_i + rho_i * (dkappa_drho_i * U_i + domega_drho_i * W_i)
@@ -2570,7 +2622,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
     g0_full = 0
     g0_nonzero = 0
     for ao, idx, weight, _ in _grid_response_blocks(
-            ni.block_loop(_sorted_mol, grids, deriv = 2), natm, 100, 200):
+            _blocks(hessobj, 'nlc1 drho', ni, _sorted_mol, grids, deriv = 2), natm, 100, 200):
         g1_full = g0_full + weight.shape[0]
 
         ao = ao[:, :, rho_nonzero_mask[g0_full : g1_full]]
@@ -2629,6 +2681,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
             grid_offsets_of_atom = cupy.cumsum(cupy.concatenate((cupy.array([0]), grid_offsets_of_atom)))
             grid_offsets_of_atom = cupy.asarray(grid_offsets_of_atom, dtype = cupy.int32)
             assert int(grid_offsets_of_atom[natm]) == ngrids
+            prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc1 pairs'] % 'density derivatives', 0)
             err = libgdft.VXC_vv10nlc_hess_eval_f_t_by_atom(
                 ctypes.cast(stream.ptr, ctypes.c_void_p),
                 ctypes.cast(f_rho_A_i.data.ptr, ctypes.c_void_p),
@@ -2656,6 +2709,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
                 ctypes.c_int(ngrids),
                 ctypes.c_int(natm),
             )
+            prog.done(always=True)
             if err != 0:
                 raise RuntimeError('Failed in VXC_vv10nlc_hess_eval_f_t_by_atom')
             del drho_dA_grid, dgamma_dA_grid, grid_offsets_of_atom
@@ -2665,6 +2719,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
         f_rho_A_i   = cupy.empty([natm, 3, ngrids], order = "C")
         f_gamma_A_i = cupy.empty([natm, 3, ngrids], order = "C")
 
+        prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc1 pairs'] % 'density derivatives', 0)
         libgdft.VXC_vv10nlc_hess_eval_f_t(
             ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(f_rho_A_i.data.ptr, ctypes.c_void_p),
@@ -2691,6 +2746,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
             ctypes.c_int(ngrids),
             ctypes.c_int(3 * natm),
         )
+        prog.done(always=True)
     del drho_dA, dgamma_dA
 
     mo_coeff = opt.sort_orbitals(mo_coeff, axis=[mo_coeff.ndim-2])
@@ -2712,7 +2768,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
     g0_full = 0
     g0_nonzero = 0
     for ao, idx, weight, _ in _grid_response_blocks(
-            ni.block_loop(_sorted_mol, grids, deriv = 2), natm, 100, 200):
+            _blocks(hessobj, 'nlc1 v', ni, _sorted_mol, grids, deriv = 2), natm, 100, 200):
         g1_full = g0_full + weight.shape[0]
 
         ao = ao[:, :, rho_nonzero_mask[g0_full : g1_full]]
@@ -2917,6 +2973,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
             E_Bgr_i = cupy.empty([natm, 3, ngrids], order = "C")
             U_Bgr_i = cupy.empty([natm, 3, ngrids], order = "C")
             W_Bgr_i = cupy.empty([natm, 3, ngrids], order = "C")
+            prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc1 pairs'] % 'motion of the points', 0)
             libgdft.VXC_vv10nlc_hess_eval_EUW_grid_response_offdiagonal(
                 ctypes.cast(stream.ptr, ctypes.c_void_p),
                 ctypes.cast(E_Bgr_i.data.ptr, ctypes.c_void_p),
@@ -2931,6 +2988,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
                 ctypes.c_int(ngrids),
                 ctypes.c_int(natm),
             )
+            prog.done(always=True)
             del rho_weight_i
             for i_atom in range(natm):
                 g0, g1 = grid_offsets_of_atom[i_atom], grid_offsets_of_atom[i_atom + 1]
@@ -2942,6 +3000,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
             E_Bw_i = cupy.empty([natm, 3, ngrids], order = "C")
             U_Bw_i = cupy.empty([natm, 3, ngrids], order = "C")
             W_Bw_i = cupy.empty([natm, 3, ngrids], order = "C")
+            prog = logger.Progress(hessobj, _PROGRESS_LABELS['nlc1 pairs'] % 'weights', 0)
             libgdft.VXC_vv10nlc_hess_eval_EUW_with_weight1(
                 ctypes.cast(stream.ptr, ctypes.c_void_p),
                 ctypes.cast(E_Bw_i.data.ptr, ctypes.c_void_p),
@@ -2955,6 +3014,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
                 ctypes.c_int(ngrids),
                 ctypes.c_int(natm * 3),
             )
+            prog.done(always=True)
 
             f_rho_grid_response_i = (E_Bw_i + E_Bgr_i) + ((U_Bw_i + U_Bgr_i) * dkappa_drho_i + (W_Bw_i + W_Bgr_i) * domega_drho_i) * rho_i
             f_gamma_grid_response_i = (W_Bw_i + W_Bgr_i) * domega_dgamma_i * rho_i
@@ -2963,7 +3023,7 @@ def _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
 
         g0_full = 0
         g0_nonzero = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, deriv = 1):
+        for ao, idx, weight, _ in _blocks(hessobj, 'nlc1 grid', ni, _sorted_mol, grids, deriv = 1):
             g1_full = g0_full + weight.shape[0]
 
             ao = ao[:, :, rho_nonzero_mask[g0_full : g1_full]]
@@ -3792,7 +3852,7 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
     if xctype == 'LDA':
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 0):
+        for ao, idx, weight, _ in _blocks(hessobj, 'xc2 weights', ni, _sorted_mol, grids, nao, deriv = 0):
             g1 = g0 + weight.shape[0]
 
             if ao.size == 0:
@@ -3813,7 +3873,8 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 2), natm, 110, 150 + D2RHO_PAIR_UNITS):
+                _blocks(hessobj, 'xc2 grid', ni, _sorted_mol, grids, nao, deriv = 2),
+                natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -3870,7 +3931,7 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
     elif xctype == 'GGA':
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 1):
+        for ao, idx, weight, _ in _blocks(hessobj, 'xc2 weights', ni, _sorted_mol, grids, nao, deriv = 1):
             g1 = g0 + weight.shape[0]
 
             if ao.size == 0:
@@ -3891,7 +3952,8 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 3), natm, 110, 150 + D2RHO_PAIR_UNITS):
+                _blocks(hessobj, 'xc2 grid', ni, _sorted_mol, grids, nao, deriv = 3),
+                natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -3956,7 +4018,7 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
     elif xctype == 'MGGA':
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 1):
+        for ao, idx, weight, _ in _blocks(hessobj, 'xc2 weights', ni, _sorted_mol, grids, nao, deriv = 1):
             g1 = g0 + weight.shape[0]
 
             if ao.size == 0:
@@ -3977,7 +4039,8 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 3), natm, 110, 150 + D2RHO_PAIR_UNITS):
+                _blocks(hessobj, 'xc2 grid', ni, _sorted_mol, grids, nao, deriv = 3),
+                natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]

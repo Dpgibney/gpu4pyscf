@@ -26,6 +26,7 @@ from gpu4pyscf.hessian import rhf as rhf_hess
 from gpu4pyscf.hessian import uhf as uhf_hess
 from gpu4pyscf.hessian.rhf import _ao2mo
 from gpu4pyscf.hessian.rks import get_dweight_dA, contract_d2weight_dAdB, get_d2mu_dr2, get_d3mu_dr3
+from gpu4pyscf.hessian.rks import _blocks
 from gpu4pyscf.hessian.rks import (_get_enlc_deriv2, _get_vnlc_deriv1, nr_rks_fnlc_mo, get_nlc_response_ground_state,
                                    _gen_vind_keeping_nlc_ground_state, _gen_vind_cheap, _hess_elec_sharing_nlc,
                                    _CheapResponse, _nlc_response_scf, _fxc_mo_add_block)
@@ -254,7 +255,7 @@ def _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory):
     if xctype == 'LDA':
         ao_deriv = 2
         for ao, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc2 diag', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             mo_coeff_mask = mo_coeff[:,mask,:]
             rhoa = numint.eval_rho2(_sorted_mol, ao[0], mo_coeff_mask[0], mo_occ[0], mask, xctype)
             rhob = numint.eval_rho2(_sorted_mol, ao[0], mo_coeff_mask[1], mo_occ[1], mask, xctype)
@@ -278,7 +279,7 @@ def _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory):
 
         ao_deriv = 3
         for ao, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc2 diag', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             mo_coeff_mask = mo_coeff[:,mask,:]
             rhoa = numint.eval_rho2(_sorted_mol, ao[:4], mo_coeff_mask[0], mo_occ[0], mask, xctype)
             rhob = numint.eval_rho2(_sorted_mol, ao[:4], mo_coeff_mask[1], mo_occ[1], mask, xctype)
@@ -317,7 +318,7 @@ def _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory):
 
         ao_deriv = 3
         for ao, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc2 diag', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             mo_coeff_mask = mo_coeff[:,mask,:]
             rhoa = numint.eval_rho2(_sorted_mol, ao[:10], mo_coeff_mask[0], mo_occ[0], mask, xctype)
             rhob = numint.eval_rho2(_sorted_mol, ao[:10], mo_coeff_mask[1], mo_occ[1], mask, xctype)
@@ -497,7 +498,7 @@ def _get_vxc_deriv2(hessobj, mo_coeff, mo_occ, max_memory):
     if xctype == 'LDA':
         t1 = log.init_timer()
         for ao_mask, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc2 pair', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             blk_size = len(weight)
             order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
             nao_sub = len(idx)
@@ -535,7 +536,7 @@ def _get_vxc_deriv2(hessobj, mo_coeff, mo_occ, max_memory):
     elif xctype == 'GGA':
         t1 = log.init_timer()
         for ao_mask, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc2 pair', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             blk_size = len(weight)
             order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
             nao_sub = len(idx)
@@ -579,7 +580,7 @@ def _get_vxc_deriv2(hessobj, mo_coeff, mo_occ, max_memory):
         d2_comps = [cupy.asarray(c) for c in ((XX, XY, XZ), (YX, YY, YZ), (ZX, ZY, ZZ))]
         t1 = log.init_timer()
         for ao_mask, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc2 pair', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             blk_size = len(weight)
             order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
             nao_sub = len(idx)
@@ -908,7 +909,7 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
     if xctype == 'LDA':
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 0):
+        for ao, idx, weight, _ in _blocks(hessobj, 'xc2 weights', ni, _sorted_mol, grids, nao, deriv = 0):
             g1 = g0 + weight.shape[0]
 
             if ao.size == 0:
@@ -932,7 +933,8 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 2), natm, 110, 150 + D2RHO_PAIR_UNITS):
+                _blocks(hessobj, 'xc2 grid', ni, _sorted_mol, grids, nao, deriv = 2),
+                natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -994,7 +996,7 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
     elif xctype == 'GGA':
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 1):
+        for ao, idx, weight, _ in _blocks(hessobj, 'xc2 weights', ni, _sorted_mol, grids, nao, deriv = 1):
             g1 = g0 + weight.shape[0]
 
             if ao.size == 0:
@@ -1018,7 +1020,8 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 3), natm, 110, 150 + D2RHO_PAIR_UNITS):
+                _blocks(hessobj, 'xc2 grid', ni, _sorted_mol, grids, nao, deriv = 3),
+                natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -1086,7 +1089,7 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
     elif xctype == 'MGGA':
         g0 = 0
-        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv = 1):
+        for ao, idx, weight, _ in _blocks(hessobj, 'xc2 weights', ni, _sorted_mol, grids, nao, deriv = 1):
             g1 = g0 + weight.shape[0]
 
             if ao.size == 0:
@@ -1110,7 +1113,8 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
 
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 3), natm, 110, 150 + D2RHO_PAIR_UNITS):
+                _blocks(hessobj, 'xc2 grid', ni, _sorted_mol, grids, nao, deriv = 3),
+                natm, 110, 150 + D2RHO_PAIR_UNITS):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -1240,7 +1244,7 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
         ao_dm0_buf = cupy.empty(2*nao*MIN_BLK_SIZE)
         t1 = t0 = log.init_timer()
         for ao_mask, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc1', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
             nao_sub = len(idx)
             if nao_sub == 0:
@@ -1293,7 +1297,7 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
         ao_dm0_buf = cupy.empty(8*nao*MIN_BLK_SIZE)
         t1 = t0 = log.init_timer()
         for ao_mask, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc1', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
             nao_sub = len(idx)
             if nao_sub == 0:
@@ -1347,7 +1351,7 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
         ao_dm0_buf = cupy.empty(8*nao*MIN_BLK_SIZE)
         t1 = t0 = log.init_timer()
         for ao_mask, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
+                in _blocks(hessobj, 'xc1', ni, _sorted_mol, grids, nao, ao_deriv, max_memory):
             order, idx, slices = _block_ao_subset(ao_idx, mask, aoslices)
             nao_sub = len(idx)
             if nao_sub == 0:
@@ -1485,7 +1489,7 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
     if xctype == 'LDA':
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 1), natm, 100, 200):
+                _blocks(hessobj, 'xc1 grid', ni, _sorted_mol, grids, nao, deriv = 1), natm, 100, 200):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -1572,7 +1576,7 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
     elif xctype == 'GGA':
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 2), natm, 100, 200):
+                _blocks(hessobj, 'xc1 grid', ni, _sorted_mol, grids, nao, deriv = 2), natm, 100, 200):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]
@@ -1695,7 +1699,7 @@ def _get_vxc_deriv1_grid_response(hessobj, mo_coeff, mo_occ, max_memory):
     elif xctype == 'MGGA':
         g0 = 0
         for ao, idx, weight, _ in _grid_response_blocks(
-                ni.block_loop(_sorted_mol, grids, nao, deriv = 2), natm, 100, 200):
+                _blocks(hessobj, 'xc1 grid', ni, _sorted_mol, grids, nao, deriv = 2), natm, 100, 200):
             g1 = g0 + weight.shape[0]
 
             ao = ao[:, :, nonzero_weight_mask[g0:g1]]

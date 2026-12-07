@@ -302,6 +302,38 @@ H -0.646 -0.464 -0.804
         assert 'New geometry' not in out[4]
         assert out[6].count('New geometry') == 18
 
+    def test_progress_lines(self):
+        # the solvent's steps of a Hessian in the progress lines of verbose 4
+        # (lib.logger.Progress): its second derivatives, its Fock matrix
+        # derivatives, and the CDS term by finite differences over the atoms
+        import io
+        import re
+        from gpu4pyscf.lib import logger
+        mol = gto.M(atom='''
+                    C        0.000000    0.000000   -0.542500
+                    H        0.000000    0.935307   -1.082500
+                    H        0.000000   -0.935307   -1.082500''', verbose=0)
+        mol.stdout = io.StringIO()
+        mol.verbose = 4
+        mf = mol.RHF().to_gpu().density_fit().SMD()
+        mf.with_solvent.solvent_descriptors = [1.3843, 1.3766, 0.0, 0.45, 35.06, 13.45, 0.0, 0.0]
+        mf.run()
+        with pyscf.lib.temporary_env(logger, PROGRESS_AFTER=0., PROGRESS_STEP=20):
+            mf.Hessian().set(auxbasis_response=2).kernel()
+        text = mol.stdout.getvalue()
+        for label in ("the solvent's second derivatives", "the solvent's Fock matrix derivatives",
+                      'CDS second derivatives by finite differences'):
+            assert re.search(r'^    %s: done in \d+ s$' % re.escape(label), text, re.M), label
+        assert re.search(r'^    CDS second derivatives by finite differences: \d+% of the atoms after \d+ s$',
+                         text, re.M)
+        # and none of them for steps this short at the default threshold
+        mol.stdout = io.StringIO()
+        mf = mol.RHF().to_gpu().density_fit().SMD()
+        mf.with_solvent.solvent_descriptors = [1.3843, 1.3766, 0.0, 0.45, 35.06, 13.45, 0.0, 0.0]
+        mf.run().Hessian().set(auxbasis_response=2).kernel()
+        text = mol.stdout.getvalue()
+        assert not re.search(r'^    .*: (done in|\d+% of the \w+ after) \d+ s$', text, re.M)
+
     def test_hess(self):
         mol = gto.M(atom='''
         C        0.000000    0.000000   -0.542500

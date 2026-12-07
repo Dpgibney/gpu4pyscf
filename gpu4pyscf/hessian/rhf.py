@@ -295,11 +295,17 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
 
     n_groups = len(uniq_l_ctr)
     # Materialize task metadata before sharing the iterator across workers.
-    tasks = iter([(i, j, k, l)
-                  for i in range(n_groups)
-                  for j in range(i+1)
-                  for k in range(i+1)
-                  for l in range(k+1)])
+    tasks = [(i, j, k, l)
+             for i in range(n_groups)
+             for j in range(i+1)
+             for k in range(i+1)
+             for l in range(k+1)]
+    costs = {t: _quartets_cost(uniq_l_ctr, t, vhfopt.bas_pair_cache[t[:2]][0].size,
+                               vhfopt.bas_pair_cache[t[2:]][0].size, 2) for t in tasks}
+    prog = logger.Progress(
+        log, 'two-electron second derivatives, ' + _jk_label(j_factor, k_factor, omega, lr_factor, sr_factor),
+        sum(costs.values()), 'integrals', sync=True)
+    tasks = iter(tasks)
 
     def proc():
         device_id = cp.cuda.device.get_device_id()
@@ -394,6 +400,7 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
                 if err1 != 0 or err2 != 0:
                     raise RuntimeError(f'RYS_per_atom_jk_ip2 kernel for {llll} failed')
                 kern_counts += 2
+            prog.add(costs[i,j,k,l])
             if log.verbose >= logger.DEBUG1:
                 ntasks = npairs_ij * npairs_kl
                 msg = f'processing {llll} on Device {device_id} tasks ~= {ntasks}'
@@ -403,6 +410,7 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
         return ejk, kern_counts, timing_collection
 
     results = multi_gpu.run(proc, non_blocking=True)
+    prog.done(always=True)
 
     if log.verbose >= logger.DEBUG1:
         log.debug1('kernel launches %d', sum(x[1] for x in results))
@@ -412,6 +420,47 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
 
     log.timer_debug1('ejk_ip2', *cput0)
     return ejk
+
+def _quartets_cost(uniq_l_ctr, task, npairs_ij, npairs_kl, deriv):
+    '''A measure of the work of the derivative integrals (of order deriv) of
+    a class of shell quartets, the groups task = (i, j, k, l) of uniq_l_ctr
+    with npairs_ij and npairs_kl shell pairs: the shares of the progress lines
+    of the drivers.
+
+    The pairs of shell pairs times their primitive quartets, the Cartesian
+    components and the roots of the quadrature, and a constant for the launch
+    of a class; the powers and the constants are fitted to the times of the
+    classes of two radicals (11 and 16 atoms, def2-TZVPD, a GTX 1650 Super).
+    There the fraction of this cost that is done stays within 0.06 (first
+    derivatives) and 0.09 (second derivatives) of the fraction of the time.
+    The kernels screen the quartets of a class as they go, so the count of
+    those they compute is not known before.'''
+    if npairs_ij == 0 or npairs_kl == 0:
+        return 0.
+    ls = [int(uniq_l_ctr[x,0]) for x in task]
+    prims = 1
+    nf = 1
+    for x, l in zip(task, ls):
+        prims *= int(uniq_l_ctr[x,1])
+        nf *= (l + 1) * (l + 2) // 2
+    nroots = (sum(ls) + deriv) // 2 + 1
+    quartets = float(npairs_ij) * float(npairs_kl) * prims
+    if deriv == 1:
+        return quartets * nf * nroots + 1.15e6
+    return quartets * nf**1.25 * nroots**2 + 9.68e6
+
+def _jk_label(j_factor, k_factor, omega, lr_factor, sr_factor):
+    '''For the progress lines: which of J and K (if any factor is given), and
+    the range of the Coulomb operator if it is not the whole'''
+    what = ''
+    if j_factor != 0 or k_factor != 0:
+        what = 'J and K' if j_factor != 0 and k_factor != 0 else 'J' if j_factor != 0 else 'K'
+    if omega is None or omega == 0:
+        return what
+    lr = 1. if lr_factor is None else lr_factor
+    sr = 0. if sr_factor is None else sr_factor
+    return what + (' (long range)' if sr == 0 else ' (short range)' if lr == 0
+                   else ' (range-separated)')
 
 def _ip2_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     ls = l_ctr_pattern[:,0]
@@ -522,11 +571,18 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
 
     n_groups = len(uniq_l_ctr)
     # Materialize task metadata before sharing the iterator across workers.
-    tasks = iter([(i, j, k, l)
-                  for i in range(n_groups)
-                  for j in range(n_groups)
-                  for k in range(n_groups)
-                  for l in range(k+1)])
+    tasks = [(i, j, k, l)
+             for i in range(n_groups)
+             for j in range(n_groups)
+             for k in range(n_groups)
+             for l in range(k+1)]
+    costs = {t: _quartets_cost(uniq_l_ctr, t, bas_ij_cache[t[:2]][0].size,
+                               vhfopt.bas_pair_cache[t[2:]][0].size, 1) for t in tasks}
+    what = 'J and K' if with_j and with_k else 'J' if with_j else 'K'
+    prog = logger.Progress(
+        log, '%s Fock matrix derivatives%s' % (what, _jk_label(0, 0, omega, lr_factor, sr_factor)),
+        sum(costs.values()), 'integrals', sync=True)
+    tasks = iter(tasks)
 
     def proc():
         device_id = cp.cuda.device.get_device_id()
@@ -595,6 +651,7 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
             if err != 0:
                 raise RuntimeError(f'RYS_build_jk kernel for {llll} failed')
             kern_counts += 1
+            prog.add(costs[i,j,k,l])
             if log.verbose >= logger.DEBUG1:
                 ntasks = npairs_ij * npairs_kl
                 msg = f'processing {llll} on Device {device_id} tasks ~= {ntasks}'
@@ -602,6 +659,7 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
         return vj, vk, kern_counts, timing_collection
 
     results = multi_gpu.run(proc, non_blocking=True)
+    prog.done(always=True)
 
     if log.verbose >= logger.DEBUG1:
         log.debug1('kernel launches %d', sum(x[2] for x in results))

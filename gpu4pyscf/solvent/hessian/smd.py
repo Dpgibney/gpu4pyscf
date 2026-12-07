@@ -45,7 +45,8 @@ def get_cds(smdobj):
     eps = 1e-4
     natm = mol.natm
     hess_cds = np.zeros([natm,natm,3,3])
-    for ia in range(mol.natm):
+    prog = logger.Progress(log, 'CDS second derivatives by finite differences', natm, 'atoms')
+    for ia in prog.items(range(mol.natm)):
         for j in range(3):
             coords[ia,j] += eps
             mol.set_geom_(coords, unit='B')
@@ -124,7 +125,8 @@ class WithSolventHess:
         if self.base.with_solvent.frozen_dm0_for_finite_difference_without_response is not None:
             raise NotImplementedError("frozen_dm0_for_finite_difference_without_response not implemented for PCM Hessian")
         logger.debug(self, 'Compute hessian from solvents')
-        self.de_solvent = self.base.with_solvent.hess(dm)
+        with logger.Progress(self, "the solvent's second derivatives", 0):
+            self.de_solvent = self.base.with_solvent.hess(dm)
         self.de_cds = get_cds(self.base.with_solvent)
         self.de = self.de_solute + self.de_solvent + self.de_cds
         return self.de
