@@ -1832,7 +1832,8 @@ class WithSolventHess:
             # the integrals with the orbital products (_mo_integrals_of)
             self._solvent_mo_integrals = None
         logger.debug(self, 'Compute hessian from solvents')
-        self.de_solvent = self.base.with_solvent.hess(dm)
+        with logger.Progress(self, "the solvent's second derivatives", 0):
+            self.de_solvent = self.base.with_solvent.hess(dm)
         self.de = self.de_solute + self.de_solvent
         return self.de
 
@@ -1842,6 +1843,7 @@ class WithSolventHess:
         # self.__class__.__bases__ are (WithSolventHess, vac_hess.__class__)
         vac_hess_klass = self.__class__.__bases__[1]
         h1ao = vac_hess_klass.make_h1(self, mo_coeff, mo_occ, atmlst=atmlst, verbose=verbose)
+        prog = logger.Progress(self, "the solvent's Fock matrix derivatives", 0)
         ints = _mo_integrals_of(self, mo_coeff, mo_occ)
         if isinstance(self.base, scf.hf.RHF):
             dm = self.base.make_rdm1()
@@ -1849,6 +1851,7 @@ class WithSolventHess:
                                       mo_integrals=ints)
             for i0, ia in enumerate(atmlst):
                 h1ao[i0] += dv[i0]
+            prog.done(always=True)
             return h1ao
         elif isinstance(self.base, scf.uhf.UHF):
             h1aoa, h1aob = h1ao
@@ -1864,6 +1867,7 @@ class WithSolventHess:
             for i0, ia in enumerate(atmlst):
                 h1aoa[i0] += dva[i0]
                 h1aob[i0] += dvb[i0]
+            prog.done(always=True)
             return h1aoa, h1aob
         else:
             raise NotImplementedError('Base object is not supported')

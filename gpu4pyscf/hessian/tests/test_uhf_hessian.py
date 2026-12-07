@@ -94,6 +94,61 @@ class KnownValues(unittest.TestCase):
         e2_gpu = mf.Hessian().to_gpu().kernel()
         assert abs(ref - e2_gpu).max() < 1e-6
 
+    def test_jk_ip1_two_densities(self):
+        # _get_jk_ip1 with the densities of the two spins, J of their sum and K of each from one
+        # pass over the integrals, against one pass for each density: for a basis with s to f
+        # functions (the unrolled kernels and the general one), for a slice of the atoms, and for
+        # the long-range K alone
+        from gpu4pyscf.hessian import rhf as rhf_gpu
+        mol1 = gto.M(
+            atom = '''
+            O       0.0000000000    -0.0000000000     0.1174000000
+            H      -0.7570000000     4.0000000000    -0.4696000000
+            H       0.7570000000     4.0000000000    -0.4696000000
+                C 1. 1. 0
+                H1 3.1 0.12 4.35
+                H2 2.1 1.31 6
+            ''',
+            basis='def2-tzvpp', unit='B', output = '/dev/null')
+        rng = numpy.random.default_rng(9)
+        nao = mol1.nao
+        dms = []
+        for nocc in (9, 8):
+            c = rng.random((nao, nocc)) - .5
+            dms.append(c.dot(c.T))
+        dms = numpy.array(dms)
+
+        def check(**kwargs):
+            vj, vk = rhf_gpu._get_jk_ip1(mol1, dms, **kwargs)
+            vja, vka = rhf_gpu._get_jk_ip1(mol1, dms[0], **kwargs)
+            vjb, vkb = rhf_gpu._get_jk_ip1(mol1, dms[1], **kwargs)
+            assert vk.shape == (2,) + vka.shape
+            scale = max(1, float(abs(vka).max()))
+            assert float(abs(vk[0] - vka).max()) < 1e-10 * scale
+            assert float(abs(vk[1] - vkb).max()) < 1e-10 * scale
+            if kwargs.get('with_j', True):
+                assert vj.shape == vja.shape
+                assert float(abs(vj - vja - vjb).max()) < 1e-10 * max(1, float(abs(vja).max()))
+            else:
+                assert vj is None
+            return vk
+
+        vk = check()
+        assert vk.shape == (2, mol1.natm, 3, nao, nao)
+        vk1 = check(atoms_slice=(1, 4))
+        assert float(abs(vk1 - vk[:,1:4]).max()) < 1e-10 * float(abs(vk).max())
+        with mol1.with_range_coulomb(0.3):
+            check(with_j=False)
+        # a library without the kernel for two densities (the checks above
+        # were this already if the library here is one): a pass for each
+        if rhf_gpu.JK_IP1_TWO_DENSITIES:
+            with lib.temporary_env(rhf_gpu, JK_IP1_TWO_DENSITIES=False):
+                vk2 = check()
+                assert float(abs(vk2 - vk).max()) < 1e-10 * float(abs(vk).max())
+                with mol1.with_range_coulomb(0.3):
+                    check(with_j=False)
+        mol1.stdout.close()
+
     def test_jk_mix(self):
         mol1 = pyscf.M(
             atom='''

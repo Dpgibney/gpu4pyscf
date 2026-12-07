@@ -1039,6 +1039,61 @@ class KnownValues(unittest.TestCase):
                                                                max_bytes = max_bytes)
                         assert cp.max(cp.abs(test - ref)) < 1e-12 * max(1, float(cp.max(cp.abs(ref))))
 
+    def test_becke_weight_second_derivative_local(self):
+        # weight_deriv2.contract_d2weight_dAdB, the contracted second derivatives of the weights from
+        # the atoms that share each grid point (their rows in a matrix product, the terms of the pairs
+        # of atoms), against the contraction of the kernel over all triples of atoms: seven atoms of
+        # five elements and a ghost atom, the two partition schemes with and without the radii
+        # adjustment, a grid sorted by atoms or not, chunks of 16 grid points and of all at once,
+        # values of both signs with zeros among them.
+        # With Stratmann's switch function and the radii adjustment the kernel over the triples of
+        # atoms is off by 1e-11 of the largest element here (against extended precision): it forms
+        # the small values of the function near its cutoff as 1 - g, where few digits are left, and
+        # divides by them. weight_deriv2 forms them as products (3e-15, with either function).
+        from gpu4pyscf.hessian import weight_deriv2
+        mol7 = pyscf.M(atom = '''
+            C 0.0 0.0 0.0
+            O 1.22 0.1 0.0
+            N -0.7 1.15 0.1
+            H -0.5 -0.95 0.05
+            H -0.2 1.95 0.3
+            H -1.7 1.1 -0.1
+            Cl 3.1 -1.7 0.6
+            ghost:O 0.9 2.9 0.4
+            ''', basis = 'sto-3g', spin = 1, verbose = 0)
+        natm = mol7.natm
+        for sort_by_atom in [False, True]:
+            for radii_adjust, stratmann in [(True, False), (False, True), (True, True), (False, False)]:
+                grids = gen_grid.Grids(mol7)
+                grids.atom_grid = (20,50)
+                if not radii_adjust:
+                    grids.radii_adjust = None
+                if stratmann:
+                    grids.becke_scheme = gen_grid.stratmann
+                grids.build(sort_grids_of_each_atom = sort_by_atom)
+                ngrids = grids.coords.shape[0]
+                values = np.random.default_rng(5).standard_normal(ngrids)
+                values[::7] = 0
+                values = cp.asarray(values)
+                for grid_range in [(0, ngrids), (1000, 2500)]:
+                    g0, g1 = grid_range
+                    ref = rks_hess.contract_d2weight_dAdB_by_array(mol7, grids, grid_range, values[g0:g1])
+                    scale = max(1, float(cp.max(cp.abs(ref))))
+                    tol = (1e-10 if stratmann else 1e-12) * scale
+                    for max_bytes in [16 * 16 * 8 * natm, rks_hess.D2WEIGHT_BYTES]:
+                        test = weight_deriv2.contract_d2weight_dAdB(mol7, grids, grid_range, values[g0:g1],
+                                                                    max_bytes)
+                        assert test.shape == (natm, natm, 3, 3)
+                        assert cp.max(cp.abs(test - ref)) < tol
+                        # symmetric in the two derivatives
+                        assert cp.max(cp.abs(test - test.transpose(1,0,3,2))) < 1e-12 * scale
+                    # the switch of the Hessians
+                    test = rks_hess.contract_d2weight_dAdB(mol7, grids, grid_range, values[g0:g1])
+                    assert cp.max(cp.abs(test - ref)) < tol
+                    with lib.temporary_env(rks_hess, D2WEIGHT_LOCAL=False):
+                        test = rks_hess.contract_d2weight_dAdB(mol7, grids, grid_range, values[g0:g1])
+                    assert cp.max(cp.abs(test - ref)) == 0
+
     def test_grid_response_hessian_ghost_atom_far_away(self):
         mol = pyscf.M(
             atom = """

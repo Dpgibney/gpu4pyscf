@@ -14,8 +14,10 @@
 
 import sys
 import time
+import threading
 import cupy
 from pyscf import lib
+from pyscf import __config__
 
 INFO = lib.logger.INFO
 NOTE = lib.logger.NOTE
@@ -110,6 +112,133 @@ def print_mem_info(rec):
           f'used={used_mem/1024**2:.2f} MB, free={free_mem/1024**2:.2f} MB, '
           f'free_blocks={free_blocks}')
     return mem_avail + free_mem
+
+# Progress lines of long loops (Progress): the first once a loop has run for
+# PROGRESS_AFTER seconds, then one at every PROGRESS_STEP percent, all with
+# Logger.info (as lib.logger.Progress of the CPU tree of this workspace)
+PROGRESS_AFTER = getattr(__config__, 'PROGRESS_AFTER', 30.)
+PROGRESS_STEP = getattr(__config__, 'PROGRESS_STEP', 10)
+
+class Progress:
+    '''Progress lines of a loop that may take long:
+
+        XC second derivatives, pair terms: 40% of the grid after 302 s
+        XC second derivatives, pair terms: done in 755 s
+
+    add(n) counts n more of the `total` units (`unit`: what they are, for the
+    line) as done. Nothing is written before the loop has run for
+    PROGRESS_AFTER seconds; then a line at once, one at every PROGRESS_STEP
+    percent, and done() writes the last. All with Logger.info: nothing below
+    that level, and nothing is then asked of the device.
+
+    The kernels of a loop may still run when the loop goes on: where a line
+    is due, the current stream is synchronized first, so that the time of
+    the line is that of the work it counts. A loop that only queues its work
+    (the drivers of the two-electron integrals) would write no line before
+    done(), which waits for it: with sync=True add() waits for the work it
+    counts, each time the count has grown by a twentieth of PROGRESS_STEP
+    percent (at the level of Logger.info and above only).
+
+    >>> prog = logger.Progress(mf, 'XC second derivatives, pair terms', ngrids)
+    >>> for ao, mask, weight, coords in prog.blocks(ni.block_loop(mol, grids, nao, 2)):
+    ...     ...
+
+    Args:
+        rec : a Logger, or an object with the attributes stdout and verbose
+        label : what the loop computes
+        total : the units of the whole loop (0: a step without a count, with
+            `with Progress(rec, label, 0):` reported when it ends if it took
+            PROGRESS_AFTER seconds)
+    '''
+    def __init__(self, rec, label, total, unit='grid', after=None, step=None,
+                 sync=False):
+        self.log = new_logger(rec, rec if isinstance(rec, lib.logger.Logger) else None)
+        self.label = label
+        self.total = total
+        self.unit = unit
+        self.sync = sync
+        self.after = PROGRESS_AFTER if after is None else after
+        self.step = PROGRESS_STEP if step is None else step
+        self.count = 0
+        self.printed = False
+        self._synced = 0
+        self._next = self.step
+        self._lock = threading.Lock()   # the loops of several devices share one
+        self._t0 = perf_counter()
+
+    def _elapsed(self):
+        cupy.cuda.get_current_stream().synchronize()
+        return perf_counter() - self._t0
+
+    def add(self, n=1):
+        '''n more units are done'''
+        with self._lock:
+            self.count += n
+            if self.log.verbose < INFO or self.total <= 0:
+                return
+            sync = self.sync and self.count - self._synced >= self.total * self.step / 2000.
+            if sync:
+                self._synced = self.count
+        if sync:
+            # not under the lock: the loops of the other devices go on
+            cupy.cuda.get_current_stream().synchronize()
+        with self._lock:
+            if perf_counter() - self._t0 < self.after:
+                return
+            pct = 100. * self.count / self.total
+            if pct < 100 and (pct >= self._next or not self.printed):
+                dt = self._elapsed()
+                self.log.info('    %s: %d%% of the %s after %d s', self.label, pct, self.unit, dt)
+                self.printed = True
+                self._next = (int(pct) // self.step + 1) * self.step
+
+    def done(self, always=False):
+        '''The loop has ended: the last line, if it wrote any (always: or if
+        it ran for `after` seconds)'''
+        if self.log.verbose < INFO:
+            return
+        with self._lock:
+            if not (self.printed or always):
+                return
+            dt = self._elapsed()
+            if self.printed or dt >= self.after:
+                self.log.info('    %s: done in %d s', self.label, dt)
+                self.printed = False
+
+    # with Progress(log, label, 0): a step without a count
+    def __enter__(self):
+        self._t0 = perf_counter()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if exc_type is None:
+            self.done(always=True)
+
+    def blocks(self, block_loop):
+        '''The items (ao, mask, weight, coords) of NumInt.block_loop, each
+        counted with its grid points when the loop asks for the next one'''
+        for blk in block_loop:
+            n = blk[2].size
+            yield blk
+            blk = None
+            self.add(n)
+        self.done(always=True)
+
+    def ranges(self, ranges):
+        '''The pairs (p0, p1) of an iterable of ranges, each counted with its
+        p1 - p0 units when the loop asks for the next one'''
+        for p0, p1 in ranges:
+            yield p0, p1
+            self.add(p1 - p0)
+        self.done(always=True)
+
+    def items(self, iterable):
+        '''The items of an iterable, each counted as one unit when the loop
+        asks for the next one'''
+        for x in iterable:
+            yield x
+            self.add(1)
+        self.done(always=True)
 
 info = lib.logger.info
 note = lib.logger.note
