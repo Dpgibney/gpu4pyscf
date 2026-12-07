@@ -180,15 +180,15 @@ def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None):
     nao_cart = mol.nao_cart()
     avail_mem -= 8 * (h1moa.size + h1mob.size)
     slice_size = int(avail_mem*0.5) // (8*3*nao_cart*nao_cart*6)
+    dm0ab = cupy.stack([dm0a, dm0b])
     for atoms_slice in lib.prange(0, natm, slice_size):
-        vja, vka = rhf_hess._get_jk_ip1(mol, dm0a, with_k=with_k, atoms_slice=atoms_slice, verbose=verbose)
-        vjb, vkb = rhf_hess._get_jk_ip1(mol, dm0b, with_k=with_k, atoms_slice=atoms_slice, verbose=verbose)
-        vj = vja + vjb
+        # the two spins in one pass over the integrals: J of the sum of
+        # their densities, K of each
+        vj, vk = rhf_hess._get_jk_ip1(mol, dm0ab, with_k=with_k, atoms_slice=atoms_slice, verbose=verbose)
         if with_k:
-            #:veffa = vja + vjb - hyb * vka
-            #:veffb = vja + vjb - hyb * vkb
-            veffa = vka
-            veffb = vkb
+            #:veffa = vj - hyb * vka
+            #:veffb = vj - hyb * vkb
+            veffa, veffb = vk
             veffa *= -hyb
             veffb *= -hyb
             veffa += vj
@@ -196,11 +196,11 @@ def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None):
         else:
             veffa = vj
             veffb = vj.copy()
-        vj = vja = vjb = vka = vkb = None
+        vj = vk = None
         if abs(omega) > 1e-10 and abs(alpha-hyb) > 1e-10:
             with mol.with_range_coulomb(omega):
-                vka_lr = rhf_hess._get_jk_ip1(mol, dm0a, with_j=False, atoms_slice=atoms_slice, verbose=verbose)[1]
-                vkb_lr = rhf_hess._get_jk_ip1(mol, dm0b, with_j=False, atoms_slice=atoms_slice, verbose=verbose)[1]
+                vka_lr, vkb_lr = rhf_hess._get_jk_ip1(mol, dm0ab, with_j=False, atoms_slice=atoms_slice,
+                                                      verbose=verbose)[1]
                 vka_lr *= (alpha-hyb)
                 vkb_lr *= (alpha-hyb)
                 veffa -= vka_lr

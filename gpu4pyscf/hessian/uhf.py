@@ -182,16 +182,16 @@ def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None):
     nao_cart = mol.nao_cart()
     avail_mem = get_avail_mem()
     slice_size = int(avail_mem*0.5) // (8*3*nao_cart*nao_cart*6)
+    dm0ab = cupy.stack([dm0a, dm0b])
     for atoms_slice in lib.prange(0, natm, slice_size):
-        vja, vka = rhf_hess_gpu._get_jk_ip1(mol, dm0a, atoms_slice=atoms_slice, verbose=verbose)
-        vjb, vkb = rhf_hess_gpu._get_jk_ip1(mol, dm0b, atoms_slice=atoms_slice, verbose=verbose)
-        #:vhfa = vja+vjb - vka
-        #:vhfb = vja+vjb - vkb
-        vhfa = vka
-        vhfb = vkb
+        # the two spins in one pass over the integrals: J of the sum of
+        # their densities, K of each
+        vj, vk = rhf_hess_gpu._get_jk_ip1(mol, dm0ab, atoms_slice=atoms_slice, verbose=verbose)
+        #:vhfa = vj - vka
+        #:vhfb = vj - vkb
+        vhfa, vhfb = vk
         vhfa *= -1
         vhfb *= -1
-        vj = vja + vjb
         vhfa += vj
         vhfb += vj
         atom0, atom1 = atoms_slice
@@ -199,7 +199,7 @@ def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None):
             for ix in range(3):
                 h1moa[ia,ix] += mo_a.T.dot(vhfa[i,ix].dot(mocca))
                 h1mob[ia,ix] += mo_b.T.dot(vhfb[i,ix].dot(moccb))
-        vj = vja = vjb = vka = vkb = vhfa = vhfb = None
+        vj = vk = vhfa = vhfb = None
     return h1moa, h1mob
 
 def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1mo,

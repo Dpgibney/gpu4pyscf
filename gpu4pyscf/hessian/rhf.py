@@ -47,6 +47,9 @@ from gpu4pyscf.gto.mole import extract_pgto_params, SortedMole
 libvhf_rys.RYS_per_atom_jk_ip2_type12.restype = ctypes.c_int
 libvhf_rys.RYS_per_atom_jk_ip2_type3.restype = ctypes.c_int
 libvhf_rys.RYS_build_jk_ip1.restype = ctypes.c_int
+# RYS_build_jk_ip1 with a second density for K (_get_jk_ip1): in the
+# libraries that export this symbol
+JK_IP1_TWO_DENSITIES = hasattr(libvhf_rys, 'RYS_jk_ip1_n_dm_max')
 
 GB = 1024*1024*1024
 ALIGNED = 4
@@ -532,8 +535,31 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
     For each atom, compute
     J = ((\nabla_X i) j| kl) (D_lk + D_ji)
     K = ((\nabla_X i) j| kl) (D_jk + D_li)
+
+    dm may hold the densities of the two spins, [2,nao,nao]: J is then that
+    of their sum, [natm,3,nao,nao], and K has an array for each of them,
+    [2,natm,3,nao,nao], from one pass over the integrals instead of one for
+    each spin. (The kernel contracts K with a second density, and J with the
+    first one alone: it is given the sum and the difference of the two. A
+    library without that kernel, JK_IP1_TWO_DENSITIES, gets a pass for each
+    spin.)
     '''
     assert mol.omega >= 0
+    if getattr(dm, 'ndim', 0) == 3 and len(dm) == 2 and not JK_IP1_TWO_DENSITIES:
+        vj, vk0 = _get_jk_ip1(mol, dm[0], with_j, with_k, atoms_slice,
+                              omega, lr_factor, sr_factor, verbose)
+        vk = None
+        if with_k:
+            vk = cp.empty((2,) + vk0.shape)
+            vk[0] = vk0
+        vk0 = None
+        vj1, vk1 = _get_jk_ip1(mol, dm[1], with_j, with_k, atoms_slice,
+                               omega, lr_factor, sr_factor, verbose)
+        if with_j:
+            vj += vj1
+        if with_k:
+            vk[1] = vk1
+        return vj, vk
     log = logger.new_logger(mol, verbose)
     cput0 = log.init_timer()
     vhfopt = _VHFOpt(mol).build()
@@ -542,10 +568,13 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
     dm = cp.asarray(dm, order='C')
     nao_orig = dm.shape[-1]
     dms = dm.reshape(-1,nao_orig,nao_orig)
+    n_dm = dms.shape[0]
+    assert n_dm == 1 or (n_dm == 2 and dm.ndim == 3)
+    if n_dm == 2:
+        dms = cp.stack([dms[0] + dms[1], dms[0] - dms[1]])
     #:dms = cp.einsum('pi,nij,qj->npq', vhfopt.coeff, dms, vhfopt.coeff)
     dms = vhfopt.apply_coeff_C_mat_CT(dms)
-    n_dm, nao = dms.shape[:2]
-    assert n_dm == 1
+    nao = dms.shape[1]
 
     omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
 
@@ -598,7 +627,7 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
         vj_ptr = vk_ptr = lib.c_null_ptr()
         assert with_j or with_k
         if with_k:
-            vk = cp.zeros(((atom1-atom0)*3, nao, nao))
+            vk = cp.zeros(((atom1-atom0)*3, n_dm, nao, nao))
             vk_ptr = ctypes.cast(vk.data.ptr, ctypes.c_void_p)
         if with_j:
             vj = cp.zeros(((atom1-atom0)*3, nao, nao))
@@ -668,9 +697,17 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
     vj = vk = None
     if with_k:
         vk = multi_gpu.array_reduce([x[1] for x in results], inplace=True)
-        vk = vhfopt.apply_coeff_CT_mat_C(vk)
+        vk = vhfopt.apply_coeff_CT_mat_C(vk.reshape(-1, nao, nao))
         vk = transpose_sum(vk)
-        vk = vk.reshape(atom1-atom0, 3, nao_orig, nao_orig)
+        if n_dm == 1:
+            vk = vk.reshape(atom1-atom0, 3, nao_orig, nao_orig)
+        else:
+            # K of the sum and of the difference of the two densities -> K of each
+            vk = vk.reshape(atom1-atom0, 3, 2, nao_orig, nao_orig).transpose(2,0,1,3,4)
+            vk[0] += vk[1]
+            vk[0] *= .5
+            vk[1] *= -1
+            vk[1] += vk[0]
     if with_j:
         vj = multi_gpu.array_reduce([x[0] for x in results], inplace=True)
         vj = vhfopt.apply_coeff_CT_mat_C(vj)
