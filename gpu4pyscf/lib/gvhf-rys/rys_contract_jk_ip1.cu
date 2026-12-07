@@ -290,9 +290,12 @@ while (1) {
             double *vj_x = jk.vj + (ia*3+0)*(size_t)nao*nao;
             double *vj_y = jk.vj + (ia*3+1)*(size_t)nao*nao;
             double *vj_z = jk.vj + (ia*3+2)*(size_t)nao*nao;
-            double *vk_x = jk.vk + (ia*3+0)*(size_t)nao*nao;
-            double *vk_y = jk.vk + (ia*3+1)*(size_t)nao*nao;
-            double *vk_z = jk.vk + (ia*3+2)*(size_t)nao*nao;
+            size_t nao2 = (size_t)nao * nao;
+            double *vk_x = jk.vk + (ia*3+0)*jk.n_dm*nao2;
+            double *vk_y = jk.vk + (ia*3+1)*jk.n_dm*nao2;
+            double *vk_z = jk.vk + (ia*3+2)*jk.n_dm*nao2;
+            int do_k2 = do_k && jk.n_dm > 1; // a second density, K alone
+            double *dm2 = dm + nao2;
             int nfi = bounds.nfi;
             int nfj = bounds.nfj;
             int nfk = bounds.nfk;
@@ -343,6 +346,24 @@ while (1) {
                     atomicAdd(vk_x+_jl, sx * dm[_ik]);
                     atomicAdd(vk_y+_jl, sy * dm[_ik]);
                     atomicAdd(vk_z+_jl, sz * dm[_ik]);
+                }
+                if (do_k2) {
+                    int _jl = _j*nao+_l;
+                    int _jk = _j*nao+_k;
+                    int _il = _i*nao+_l;
+                    int _ik = _i*nao+_k;
+                    atomicAdd(vk_x+nao2+_ik, sx * dm2[_jl]);
+                    atomicAdd(vk_y+nao2+_ik, sy * dm2[_jl]);
+                    atomicAdd(vk_z+nao2+_ik, sz * dm2[_jl]);
+                    atomicAdd(vk_x+nao2+_il, sx * dm2[_jk]);
+                    atomicAdd(vk_y+nao2+_il, sy * dm2[_jk]);
+                    atomicAdd(vk_z+nao2+_il, sz * dm2[_jk]);
+                    atomicAdd(vk_x+nao2+_jk, sx * dm2[_il]);
+                    atomicAdd(vk_y+nao2+_jk, sy * dm2[_il]);
+                    atomicAdd(vk_z+nao2+_jk, sz * dm2[_il]);
+                    atomicAdd(vk_x+nao2+_jl, sx * dm2[_ik]);
+                    atomicAdd(vk_y+nao2+_jl, sy * dm2[_ik]);
+                    atomicAdd(vk_z+nao2+_jl, sz * dm2[_ik]);
                 }
             }
         }
@@ -1661,6 +1682,11 @@ extern int rys_ejk_ip1_unrolled(RysIntEnvVars *envs, JKEnergy *jk, BoundsInfo *b
                                 uint32_t *pool, double *dd_pool, int *head, int workers);
 
 extern "C" {
+// RYS_build_jk_ip1 takes n_dm = 2: K of two densities in one pass, vk
+// [natm*3, n_dm, nao, nao], and J of the first one. Python looks for this
+// symbol before it passes two (hessian.rhf._get_jk_ip1).
+int RYS_jk_ip1_n_dm_max(void) { return 2; }
+
 int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int atom_offset,
                      double omega, double lr_factor, double sr_factor,
                      RysIntEnvVars envs, int *scheme, int *shls_slice,
