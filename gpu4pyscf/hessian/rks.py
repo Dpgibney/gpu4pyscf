@@ -2405,20 +2405,35 @@ def _d2weight_dAdB_other_atoms(mol, grids, grid_range = None):
     )
     return d2weight_dAdB
 
-# The bytes of the second derivatives of the weights that contract_d2weight_dAdB
-# holds at a time (9 natm^2 doubles for each grid point)
+# The bytes of arrays that contract_d2weight_dAdB holds at a time
 D2WEIGHT_BYTES = 256 * 2**20
+# The second derivatives of the weights from the atoms that share a grid point
+# (hessian.weight_deriv2). False: from the kernel of get_d2weight_dAdB, with
+# the work of every triple of atoms at every grid point
+D2WEIGHT_LOCAL = True
 
 def contract_d2weight_dAdB(mol, grids, grid_range, values, max_bytes=None):
     '''sum_g d2w_g/dAdB values[g] over the grid points g of grid_range, as
     [natm,natm,3,3]: contract("ABdDg,g->ABdD", get_d2weight_dAdB(mol, grids,
     grid_range), values) without its [natm,natm,3,3,ngrids] array (958 MB for
-    a block of 4096 points at 57 atoms, 2.9 GB at 100) and without its loops
-    over the atoms. The grid points are taken max_bytes of that array at a
-    time (D2WEIGHT_BYTES), and the derivatives with respect to the atom of a
-    grid point, which the kernel leaves to translational invariance, are
-    taken from the contracted ones: per atom of the grid points, one for a
-    grid sorted by atoms.'''
+    a block of 4096 points at 57 atoms, 2.9 GB at 100), within max_bytes of
+    arrays (D2WEIGHT_BYTES). With D2WEIGHT_LOCAL the work of a grid point is
+    that of the few atoms that share it (weight_deriv2), not that of every
+    triple of atoms.'''
+    if max_bytes is None:
+        max_bytes = D2WEIGHT_BYTES
+    if D2WEIGHT_LOCAL:
+        from gpu4pyscf.hessian import weight_deriv2
+        return weight_deriv2.contract_d2weight_dAdB(mol, grids, grid_range, values, max_bytes)
+    return contract_d2weight_dAdB_by_array(mol, grids, grid_range, values, max_bytes)
+
+def contract_d2weight_dAdB_by_array(mol, grids, grid_range, values, max_bytes=None):
+    '''contract_d2weight_dAdB from the kernel of get_d2weight_dAdB. The grid
+    points are taken max_bytes of its array at a time (9 natm^2 doubles for
+    each grid point), and the derivatives with respect to the atom of a grid
+    point, which the kernel leaves to translational invariance, are taken
+    from the contracted ones: per atom of the grid points, one for a grid
+    sorted by atoms.'''
     if max_bytes is None:
         max_bytes = D2WEIGHT_BYTES
     g0, g1 = grid_range
