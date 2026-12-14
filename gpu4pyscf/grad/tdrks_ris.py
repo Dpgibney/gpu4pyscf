@@ -87,6 +87,7 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO):
     """
     if td_grad.base.Ktrunc != 0.0:
         raise NotImplementedError('Ktrunc or frozen method is not supported yet')
+    tdrks._raise_if_nlc(td_grad, 'TDDFT-ris gradients')
     log = logger.new_logger(td_grad, verbose)
     time0 = logger.init_timer(td_grad)
 

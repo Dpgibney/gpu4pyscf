@@ -32,6 +32,8 @@ def get_nacv_ee(td_nac, x_y_I, x_y_J, E_I, E_J, atmlst=None, verbose=logger.INFO
     """
     Nonadiabatic coupling vector (NACV) between Spin-flip TDA/TDDFT excited states.
     """
+    from gpu4pyscf.grad.tdrks import _raise_if_nlc
+    _raise_if_nlc(td_nac, 'Spin-flip TDA/TDDFT nonadiabatic couplings')
     log = logger.new_logger(td_nac, verbose)
     time0 = logger.init_timer(td_nac)
 

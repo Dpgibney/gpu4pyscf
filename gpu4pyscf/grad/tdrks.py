@@ -539,6 +539,20 @@ def _check_nlc(td_grad):
     return True
 
 
+def _raise_if_nlc(td_obj, what):
+    '''For the TDDFT derivatives that leave out the VV10 terms of _vv10_terms (the
+    VV10 potential of the ground-state Fock matrix, which enters the orbital
+    response and the derivative of that Fock matrix): raise for a VV10 functional,
+    whose results would lack these terms.'''
+    mf = td_obj.base._scf
+    if hasattr(mf, 'do_nlc') and mf.do_nlc():
+        raise NotImplementedError(
+            f'{what} of VV10 functionals ({mf.xc}) are not implemented: the terms of '
+            'the VV10 potential of the ground state are missing (the TDA/TDDFT '
+            'gradients of grad.tdrks and grad.tduks have them). Without VV10 '
+            '(mf.nlc = False) the functional is a different one.')
+
+
 def _vv10_terms(td_grad, dms, with_vxc=False, kept=None):
     '''The VV10 terms of the gradients of excitation energies whose kernel leaves
     VV10 out (exclude_nlc). The orbital energies still come from the ground-state
