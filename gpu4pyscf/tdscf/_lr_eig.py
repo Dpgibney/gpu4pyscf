@@ -39,6 +39,13 @@ except ImportError:
 # iteration may become slower. The overall cost of Davidson might not be
 # actually improved. Set this parameter with cautious, after benchmarking
 # performance.
+# None: as many trial vectors as roots are sought, or as the initial guess has
+# if more (eigh and real_eig). get_init_guess adds the excitations degenerate
+# with its last one, and with only nroots Ritz vectors followed after the first
+# iteration a root that starts above them is never expanded: benzene
+# B3LYP/def2-SVP, full TDDFT, 8 states, lost its bright E1u pair (7.33 eV;
+# pyscf/gpu4pyscf#1105); following the 10 of the guess finds it with 60 trial
+# vectors (block 20: 109).
 MAX_SPACE_INC = None
 
 def eigh(aop, x0, precond, tol_residual=1e-5, lindep=1e-12, nroots=1,
@@ -100,7 +107,7 @@ def eigh(aop, x0, precond, tol_residual=1e-5, lindep=1e-12, nroots=1,
 
     x0_size = x0.shape[1]
     if MAX_SPACE_INC is None:
-        space_inc = nroots
+        space_inc = max(nroots, len(x0))
     else:
         # Adding too many trial bases in each iteration may cause larger errors
         space_inc = max(nroots, min(MAX_SPACE_INC, x0_size//2))
@@ -227,9 +234,17 @@ def eigh(aop, x0, precond, tol_residual=1e-5, lindep=1e-12, nroots=1,
                       icyc, len(xs), max_dx_norm, e, de[ide])
             break
 
-        # remove subspace linear dependency
+        # remove subspace linear dependency. Each correction is normalized
+        # before its projection, so that lindep measures how much of it lies
+        # outside the trial space. Its length follows the residual: tested
+        # unnormalized, independent corrections were dropped once |r| fell
+        # below about sqrt(lindep), and tight convergence stalled.
         r_index = dx_norm > tol_residual
-        xt[r_index] = precond(xt[r_index], w[:t_size][r_index])
+        xt_r = precond(xt[r_index], w[:t_size][r_index])
+        r_norms = cp.linalg.norm(xt_r, axis=1)
+        r_norms[r_norms == 0] = 1
+        xt[r_index] = xt_r / r_norms[:,None]
+        xt_r = None
         for _ in range(2):  # double Gram-Schmidt orthogonalization
             xt -= xs.conj().dot(xt.T).T.dot(xs)
         xt_norm = cp.linalg.norm(xt, axis=1)
@@ -461,20 +476,25 @@ def eig(aop, x0, precond, tol_residual=1e-5, nroots=1, x0sym=None, pick=None,
                       icyc, len(xs), max_dx_norm, e, de[ide])
             break
 
-        # remove subspace linear dependency
+        # remove subspace linear dependency (corrections normalized first, see
+        # eigh)
         for k, xk in enumerate(xt):
             if dx_norm[k] > tol_residual:
                 xt[k] = precond(xk, e[0])
+                norm = cp.linalg.norm(xt[k])
+                if norm > 0:
+                    xt[k] /= norm
 
-        xt -= xs.conj().dot(xt.T).T.dot(xs)
-        c = _conj_dot(xs, xt)
-        xt[:,:half_size] -= c.T.dot(xs[:,half_size:].conj())
-        xt[:,half_size:] -= c.T.dot(xs[:,:half_size].conj())
+        for _ in range(2):
+            xt -= xs.conj().dot(xt.T).T.dot(xs)
+            c = _conj_dot(xs, xt)
+            xt[:,:half_size] -= c.T.dot(xs[:,half_size:].conj())
+            xt[:,half_size:] -= c.T.dot(xs[:,:half_size].conj())
 
         # Remove quasi linearly dependent bases, as they cause more numerical
         # errors in _symmetric_orth
         xt_norm = cp.linalg.norm(xt, axis=1)
-        xt_to_keep = (dx_norm > tol_residual) & (xt_norm > max(lindep**.5, tol_residual))
+        xt_to_keep = (dx_norm > tol_residual) & (xt_norm > lindep**.5)
         xt = xt[xt_to_keep]
         if len(xt) > 0:
             xt /= xt_norm[xt_to_keep, None]
@@ -573,7 +593,7 @@ def real_eig(aop, x0, precond, tol_residual=1e-5, nroots=1, x0sym=None, pick=Non
     W = x0[:,A_size:]
     x0 = (V, W)
     if MAX_SPACE_INC is None:
-        space_inc = nroots
+        space_inc = max(nroots, len(V))
     else:
         # Adding too many trial bases in each iteration may cause larger errors
         space_inc = max(nroots, min(MAX_SPACE_INC, A_size//2))
@@ -737,6 +757,11 @@ def real_eig(aop, x0, precond, tol_residual=1e-5, nroots=1, x0sym=None, pick=Non
 
         r_index = r_norms > tol_residual
         XY_new = precond(cp.vstack([R_x[:,r_index], R_y[:,r_index]]).T, w[r_index])
+        # Normalized, so that the lindep test of VW_Gram_Schmidt_fill_holder
+        # does not drop corrections for being short (see eigh)
+        xy_norms = cp.linalg.norm(XY_new, axis=1)
+        xy_norms[xy_norms == 0] = 1
+        XY_new /= xy_norms[:,None]
         X_new = XY_new[:,:A_size].T
         Y_new = XY_new[:,A_size:].T
         if x0sym is None:

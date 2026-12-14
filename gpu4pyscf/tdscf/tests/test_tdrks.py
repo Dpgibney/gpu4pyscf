@@ -251,10 +251,14 @@ class KnownValues(unittest.TestCase):
         td = mf_lda_nodf.TDA()
         assert td.device == 'gpu'
         td.singlet = False
-        td.lindep=1.0E-6
-        es = td.kernel(nstates=5)[0]
+        # Six states, as above: the guess of five lacks the excitation of the
+        # fourth root (a sigma state, which no pi vector reaches), and the
+        # solver finds the pi pair above it instead. td.lindep = 1e-6 used to
+        # find it by chance, through corrections the old dependence test
+        # dropped for being short.
+        es = td.kernel(nstates=6)[0]
         a, b = td.get_ab()
-        ref = diagonalize_tda(a, nroots=5)
+        ref = diagonalize_tda(a, nroots=6)
         self.assertAlmostEqual(abs(es - ref).max(), 0, 8)
 
     def test_tddft_b88p86_triplet(self):
@@ -538,6 +542,31 @@ class KnownValues(unittest.TestCase):
         abxy_ref = ftdhf(cp.asarray([xy])).get().reshape(2,nocc,nvir)
         self.assertAlmostEqual(abs(ab1 - abxy_ref[0]).max(), 0, 9)
         self.assertAlmostEqual(abs(ab2 - abxy_ref[1]).max(), 0, 9)
+
+    def test_tddft_degenerate_guess(self):
+        # Benzene (D6h), 8 states: the guess has 10 vectors, the lowest orbital
+        # gaps and their degenerate partners. Following only nstates Ritz
+        # vectors after the first iteration left the bright E1u pair, which
+        # starts above them, unexpanded, and the solver converged without it
+        # (pyscf/gpu4pyscf#1105; 2e-2 Eh off)
+        mol = gto.M(atom="""C 0.00000000 1.39250263 0.00000000
+C -1.20594266 0.69625132 0.00000000
+C -1.20594266 -0.69625132 0.00000000
+C 0.00000000 -1.39250263 0.00000000
+C 1.20594266 -0.69625132 0.00000000
+C 1.20594266 0.69625132 0.00000000
+H -2.14171592 1.23652026 0.00000000
+H -2.14171592 -1.23652026 0.00000000
+H 0.00000000 -2.47304053 0.00000000
+H 2.14171592 -1.23652026 0.00000000
+H 2.14171592 1.23652026 0.00000000
+H 0.00000000 2.47304053 0.00000000""", basis='631g', verbose=0)
+        mf = mol.RKS(xc='b3lyp').to_gpu().run(conv_tol=1e-10)
+        e = mf.TDDFT().kernel(nstates=8)[0]
+        # The lowest roots of the full matrix (PySCF, td.get_ab())
+        ref = [0.2077070131, 0.2389404407, 0.2774175087, 0.2774176494,
+               0.2935703782, 0.2972744375, 0.2972745507, 0.2979023740]
+        self.assertAlmostEqual(abs(cp.asnumpy(e) - ref).max(), 0, 6)
 
 if __name__ == "__main__":
     print("Full Tests for TD-RKS")
