@@ -402,6 +402,30 @@ class KnownValues(unittest.TestCase):
         dg = _check_grid_response("wb97m-v", nlcgrids=(14, 50))
         assert abs(dg[0, 2] - -9.7635430826e-05) < 1e-7
 
+    def test_vv10_f_t_source(self):
+        # S of the kernel over each pair once against the f_t kernel on two
+        # copies of the points, the first without trial density and without the
+        # derivatives of kappa and omega (its sums then have the derivatives at
+        # the other point alone), for trial densities of random sizes
+        import cupy as cp
+        from gpu4pyscf.grad import tdrks
+        from gpu4pyscf.hessian.rks import get_nlc_response_ground_state, libgdft
+        if not hasattr(libgdft, "VXC_vv10nlc_hess_eval_f_t_source"):
+            self.skipTest("a compiled library without the kernel")
+        mf = dft.RKS(mol, xc="wb97m-v").to_gpu()
+        mf.grids.atom_grid = (50, 194)
+        mf.nlcgrids.atom_grid = (14, 50)
+        mf.kernel()
+        gs = get_nlc_response_ground_state(mf, mf.mol, cp.asarray(mf.mo_coeff), cp.asarray(mf.mo_occ))
+        n = gs.rho_i.size
+        rng = cp.random.default_rng(7)
+        rho_t = gs.rho_i * rng.standard_normal(n)
+        gamma_t = (gs.nabla_rho_i**2).sum(axis=0) * rng.standard_normal(n)
+        S = tdrks._vv10_f_t_source(gs, rho_t, gamma_t)
+        ref = tdrks._vv10_f_t_source_two_copies(gs, rho_t, gamma_t)
+        assert float(abs(ref).max()) > 1e-4
+        assert float(abs(S - ref).max() / abs(ref).max()) < 1e-12
+
     def test_grad_vv10_kernel_not_implemented(self):
         mf = dft.RKS(mol, xc="wb97m-v").to_gpu()
         mf.grids.atom_grid = (50, 194)

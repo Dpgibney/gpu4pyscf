@@ -111,11 +111,15 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     f1vo, f1oo, vxc1, k1ao = _contract_xc_kernel(
         td_grad, mf.xc, cp.stack((dmxpya, dmxpyb)), cp.stack((dmzooa, dmzoob)), True, True)
     nlc_kept = []
+    # the VV10 responses at the points of the two _vv10_terms below, which the
+    # grid response takes (that of rho_P is half their sum)
+    nlc_f_t = [] if td_grad.grid_response else None
     if with_nlc:
         # As in tdrks.grad_elec. VV10 is a functional of the total density:
         # its response to the difference density and its ground-state
         # potential are the same for both spins.
-        f1oo_nlc, vxc1_nlc = tdrks._vv10_terms(td_grad, (dmzooa + dmzoob)[None], True, nlc_kept)
+        f1oo_nlc, vxc1_nlc = tdrks._vv10_terms(td_grad, (dmzooa + dmzoob)[None], True, nlc_kept,
+                                               nlc_f_t)
         f1oo += f1oo_nlc[0]
         vxc1[:, 1:] += vxc1_nlc[1:]
         f1oo_nlc = vxc1_nlc = None
@@ -331,7 +335,8 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
         # the VV10 response of the orbital response (of the total density of
         # the symmetric parts of z1ao, as fxcz1)
         dmz = z1ao[0] + z1ao[1]
-        fxcz1 += tdrks._vv10_terms(td_grad, ((dmz + dmz.T) * .5)[None], False, nlc_kept)[0][0]
+        fxcz1 += tdrks._vv10_terms(td_grad, ((dmz + dmz.T) * .5)[None], False, nlc_kept,
+                                   nlc_f_t)[0][0]
         dmz = None
     de_grid = None
     if td_grad.grid_response:
@@ -340,9 +345,11 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
         de_grid = tdrks._grid_response(
             td_grad, (oo0a, oo0b), (dmz1dooa*.5, dmz1doob*.5), (dmxpya, dmxpyb), None)
         if with_nlc:
-            de_grid += tdrks._vv10_grid_response(td_grad, (dmz1dooa + dmz1doob)*.5, nlc_kept)
+            # rho_P = rho[dmzooa + dmzoob + the symmetric part of z1ao_a + z1ao_b] / 2
+            f_t = [(x[0] + y[0]) * .5 for x, y in zip(*nlc_f_t)]
+            de_grid += tdrks._vv10_grid_response(td_grad, (dmz1dooa + dmz1doob)*.5, nlc_kept, f_t)
         log.timer('grid response', *t_grid)
-    nlc_kept = None
+    nlc_kept = nlc_f_t = None
 
     veff1_0 = vxc1[:, 1:]
     veff1_1 = (f1oo[:, 1:] + fxcz1[:, 1:] + k1ao[:, 1:] * 2) * 2  # *2 for dmz1doo+dmz1oo.T
