@@ -253,6 +253,8 @@ def get_nacv_multi(td_nac, x_list, y_list, E_list, singlet=True, ge_targets=None
     """
     if not singlet:
         raise NotImplementedError('Only supports for singlet states')
+    from gpu4pyscf.grad.tdrks import _raise_if_nlc
+    _raise_if_nlc(td_nac, 'Nonadiabatic couplings and gradients of NAC_multistates')
     log = logger.new_logger(td_nac, verbose)
     time0 = log.init_timer()
 

@@ -4327,12 +4327,12 @@ def nr_rks_fxc_mo(ni, mol, grids, xc_code, dm0=None, dms=None, mo_coeff=None, re
 NLCResponseGroundState = namedtuple('NLCResponseGroundState', [
     'grids', 'opt', 'rho_nonzero_mask', 'grids_coords', 'grids_weights', 'rho_i', 'nabla_rho_i',
     'omega_i', 'domega_drho_i', 'domega_dgamma_i', 'd2omega_drho2_i', 'd2omega_dgamma2_i', 'd2omega_drho_dgamma_i',
-    'kappa_i', 'dkappa_drho_i', 'd2kappa_drho2_i', 'U_i', 'W_i', 'A_i', 'B_i', 'C_i', 'f_gamma_i'])
+    'kappa_i', 'dkappa_drho_i', 'd2kappa_drho2_i', 'U_i', 'W_i', 'A_i', 'B_i', 'C_i', 'f_gamma_i', 'E_i'])
 
 def get_nlc_response_ground_state(mf, mol, mo_coeff, mo_occ, kept = None):
     """
     The part of nr_rks_fnlc_mo that depends only on the ground state: the NLC grid points with non-negligible
-    density, rho and its gradient there, omega, kappa and their derivatives, and the pair sums U, W, A, B, C.
+    density, rho and its gradient there, omega, kappa and their derivatives, and the pair sums U, W, A, B, C, E.
     It takes a pass over the grid's AOs and an all-pair kernel, so solvers that call nr_rks_fnlc_mo once per
     cycle with the same orbitals build it once and pass it as ground_state.
 
@@ -4427,7 +4427,7 @@ def get_nlc_response_ground_state(mf, mol, mo_coeff, mo_occ, kept = None):
     A_i = cupy.empty(ngrids)
     B_i = cupy.empty(ngrids)
     C_i = cupy.empty(ngrids)
-    E_i = cupy.empty(ngrids) # Not used
+    E_i = cupy.empty(ngrids) # for the energy terms (grad.tdrks._vv10_grid_response)
     libgdft.VXC_vv10nlc_hess_eval_UWABCE(
         ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
@@ -4443,14 +4443,13 @@ def get_nlc_response_ground_state(mf, mol, mo_coeff, mo_occ, kept = None):
         ctypes.c_int(ngrids)
     )
     del rho_weight_i
-    del E_i
 
     f_gamma_i = rho_i * domega_dgamma_i * W_i
 
     ground_state = NLCResponseGroundState(
         grids, opt, rho_nonzero_mask, grids_coords, grids_weights, rho_i, nabla_rho_i,
         omega_i, domega_drho_i, domega_dgamma_i, d2omega_drho2_i, d2omega_dgamma2_i, d2omega_drho_dgamma_i,
-        kappa_i, dkappa_drho_i, d2kappa_drho2_i, U_i, W_i, A_i, B_i, C_i, f_gamma_i)
+        kappa_i, dkappa_drho_i, d2kappa_drho2_i, U_i, W_i, A_i, B_i, C_i, f_gamma_i, E_i)
     if kept is not None:
         kept.append(ground_state)
     return ground_state
@@ -4494,7 +4493,7 @@ def nr_rks_fnlc_mo(mf, mol, mo_coeff, mo_occ, dm1s, return_in_mo = True, ground_
         ground_state = get_nlc_response_ground_state(mf, mol, mo_coeff, mo_occ)
     (grids, opt, rho_nonzero_mask, grids_coords, grids_weights, rho_i, nabla_rho_i,
      omega_i, domega_drho_i, domega_dgamma_i, d2omega_drho2_i, d2omega_dgamma2_i, d2omega_drho_dgamma_i,
-     kappa_i, dkappa_drho_i, d2kappa_drho2_i, U_i, W_i, A_i, B_i, C_i, f_gamma_i) = ground_state
+     kappa_i, dkappa_drho_i, d2kappa_drho2_i, U_i, W_i, A_i, B_i, C_i, f_gamma_i, _) = ground_state
     ngrids_full = grids.coords.shape[0]
     ngrids = grids_coords.shape[0]
     ni = mf._numint

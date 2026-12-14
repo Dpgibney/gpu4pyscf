@@ -47,6 +47,7 @@ def grad_elec(td_grad, x_y, atmlst=None, verbose=logger.INFO):
             TDDFT X and Y amplitudes. If Y is set to 0, this function computes
             TDA energy gradients.
     """
+    tdrks_grad._raise_if_nlc(td_grad, 'Spin-flip TDA/TDDFT gradients')
     log = logger.new_logger(td_grad, verbose)
     time0 = logger.init_timer(td_grad)
 

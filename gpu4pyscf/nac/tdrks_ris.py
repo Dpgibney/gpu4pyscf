@@ -62,6 +62,7 @@ def get_nacv_ee(td_nac, x_yI, x_yJ, EI, EJ, singlet=True, atmlst=None, verbose=l
     """
     if td_nac.base.Ktrunc != 0.0:
         raise NotImplementedError('Ktrunc or frozen method is not supported yet')
+    tdrks._raise_if_nlc(td_nac, 'TDDFT-ris nonadiabatic couplings')
     log = logger.new_logger(td_nac, verbose)
     time0 = logger.init_timer(td_nac)
 

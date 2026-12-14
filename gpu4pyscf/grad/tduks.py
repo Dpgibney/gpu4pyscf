@@ -333,6 +333,15 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
         dmz = z1ao[0] + z1ao[1]
         fxcz1 += tdrks._vv10_terms(td_grad, ((dmz + dmz.T) * .5)[None], False, nlc_kept)[0][0]
         dmz = None
+    de_grid = None
+    if td_grad.grid_response:
+        t_grid = log.init_timer()
+        # the difference densities of each spin are dmz1doo_s / 2
+        de_grid = tdrks._grid_response(
+            td_grad, (oo0a, oo0b), (dmz1dooa*.5, dmz1doob*.5), (dmxpya, dmxpyb), None)
+        if with_nlc:
+            de_grid += tdrks._vv10_grid_response(td_grad, (dmz1dooa + dmz1doob)*.5, nlc_kept)
+        log.timer('grid response', *t_grid)
     nlc_kept = None
 
     veff1_0 = vxc1[:, 1:]
@@ -350,6 +359,8 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     dveff1_2  = rhf_grad.contract_h1e_dm(mol, veff1_2_a, dmxpya, hermi=0)
     dveff1_2 += rhf_grad.contract_h1e_dm(mol, veff1_2_b, dmxpyb, hermi=0)
     de += cp.asnumpy(dh1e_ground + dh1e_td) + dveff1_0 + dveff1_1 + dveff1_2
+    if de_grid is not None:
+        de += de_grid
     if atmlst is not None:
         de = de[atmlst]
     log.timer('TDUKS nuclear gradients', *time0)
@@ -410,7 +421,9 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True, with_k
         fmat_, ao_deriv = tdrks._gga_eval_mat_, 2
     elif xctype == "MGGA":
         fmat_, ao_deriv = tdrks._mgga_eval_mat_, 2
-        logger.warn(td_grad, "TDUKS-MGGA Gradients may be inaccurate due to grids response")
+        if not getattr(td_grad, 'grid_response', False):
+            logger.warn(td_grad, "TDUKS-MGGA Gradients may be inaccurate due to grids response "
+                        "(grid_response = True adds it)")
     else:
         raise NotImplementedError(f"td-uks for functional {xc_code}")
 
@@ -484,6 +497,18 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True, with_k
 
 
 class Gradients(tduhf.Gradients):
+    '''TDDFT (TDA) nuclear gradients of an excited state of UKS; grid_response as
+    in grad.tdrks.Gradients.'''
+
+    _keys = {'grid_response'}
+
+    grid_response = False
+
+    def dump_flags(self, verbose=None):
+        tduhf.Gradients.dump_flags(self, verbose)
+        logger.new_logger(self, verbose).info('grid_response = %s', self.grid_response)
+        return self
+
     grad_elec = grad_elec
 
 

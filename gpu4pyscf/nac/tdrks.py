@@ -61,6 +61,7 @@ def get_nacv_ge(td_nac, x_yI, EI, singlet=True, atmlst=None, verbose=logger.INFO
     """
     if singlet is False:
         raise NotImplementedError('Only supports for singlet states')
+    tdrks._raise_if_nlc(td_nac, 'Nonadiabatic couplings')
     log = logger.new_logger(td_nac, verbose)
     time0 = logger.init_timer(td_nac)
 
@@ -238,6 +239,7 @@ def get_nacv_ee(td_nac, x_yI, x_yJ, EI, EJ, singlet=True, atmlst=None, verbose=l
     """
     if singlet is False:
         raise NotImplementedError('Only supports for singlet states')
+    tdrks._raise_if_nlc(td_nac, 'Nonadiabatic couplings')
     log = logger.new_logger(td_nac, verbose)
     time0 = logger.init_timer(td_nac)
 
