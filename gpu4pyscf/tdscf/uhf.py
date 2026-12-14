@@ -751,7 +751,15 @@ class TDBase(tdhf_gpu.TDBase):
 
     def gen_response(self, mo_coeff=None, mo_occ=None, hermi=0):
         '''Generate function to compute A x'''
-        return self._scf.gen_response(mo_coeff=None, mo_occ=None, hermi=hermi)
+        # The VV10 kernel follows exclude_nlc, as for RHF (tdscf.rhf) and for
+        # the solvated models (solvent.tdscf.pcm): without with_nlc the
+        # response had it whatever exclude_nlc said, unlike the gradients
+        if (self.exclude_nlc and
+            isinstance(self._scf, KohnShamDFT) and self._scf.do_nlc()):
+            logger.warn(self, 'NLC functional found in the DFT object. Its contribution is '
+                        'not included in the TDDFT response function.')
+        return self._scf.gen_response(mo_coeff=None, mo_occ=None, hermi=hermi,
+                                      with_nlc=not self.exclude_nlc)
 
     def get_ab(self, mf=None):
         if mf is None: mf = self._scf

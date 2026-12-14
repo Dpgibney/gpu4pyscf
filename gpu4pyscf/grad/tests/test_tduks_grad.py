@@ -263,6 +263,17 @@ class KnownValues(unittest.TestCase):
     # def test_grad_tpss_tddft_spinconserving_numerical(self):
     #     _check_grad(mol, xc="tpss", tol=1e-4, lindep=1.0e-6, tda=False, method="numerical")
 
+    def test_vv10_kernel_follows_exclude_nlc(self):
+        # The UKS response had the VV10 kernel whatever exclude_nlc said
+        mf = dft.UKS(mol, xc="wb97m-v").to_gpu()
+        mf.grids.atom_grid = (50, 194)
+        mf.nlcgrids.atom_grid = (26, 110)
+        mf.kernel()
+        e = mf.TDA().run(nstates=3, conv_tol=1e-7).e
+        mf.nlc = False
+        e_ref = mf.TDA().run(nstates=3, conv_tol=1e-7).e
+        assert abs(e - e_ref).max() < 1e-7
+
 
 if __name__ == "__main__":
     print("Full Tests for TD-UKS Gradient")
