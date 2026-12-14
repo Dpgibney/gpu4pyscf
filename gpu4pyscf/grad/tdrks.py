@@ -88,11 +88,14 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     with_nlc = _check_nlc(td_grad)
     f1vo, f1oo, vxc1, k1ao = _contract_xc_kernel(td_grad, mf.xc, dmxpy, dmzoo, True, True, singlet)
     nlc_kept = []
+    # the VV10 responses at the points of the two _vv10_terms below, which the
+    # grid response takes (that of rho_P is half their sum)
+    nlc_f_t = [] if td_grad.grid_response else None
     if with_nlc:
         # The VV10 response of the difference density (of the total density
         # 2 dmzoo, as f1oo) and the derivatives of the ground-state VV10
         # potential (as vxc1), see _vv10_terms
-        f1oo_nlc, vxc1_nlc = _vv10_terms(td_grad, dmzoo[None] * 2, True, nlc_kept)
+        f1oo_nlc, vxc1_nlc = _vv10_terms(td_grad, dmzoo[None] * 2, True, nlc_kept, nlc_f_t)
         f1oo += f1oo_nlc[0]
         vxc1[1:] += vxc1_nlc[1:]
         f1oo_nlc = vxc1_nlc = None
@@ -305,15 +308,18 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     if with_nlc:
         # the VV10 response of the orbital response (of the total density
         # z1aoS, as fxcz1)
-        fxcz1 += _vv10_terms(td_grad, z1aoS.view(cp.ndarray)[None], False, nlc_kept)[0][0]
+        fxcz1 += _vv10_terms(td_grad, z1aoS.view(cp.ndarray)[None], False, nlc_kept,
+                             nlc_f_t)[0][0]
     de_grid = None
     if td_grad.grid_response:
         t_grid = log.init_timer()
         de_grid = _grid_response(td_grad, oo0, dmz1doo, dmxpy, singlet)
         if with_nlc:
-            de_grid += _vv10_grid_response(td_grad, dmz1doo, nlc_kept)
+            # rho_P = rho[2 dmzoo + z1aoS] / 2
+            f_t = [(x[0] + y[0]) * .5 for x, y in zip(*nlc_f_t)]
+            de_grid += _vv10_grid_response(td_grad, dmz1doo, nlc_kept, f_t)
         log.timer('grid response', *t_grid)
-    nlc_kept = None
+    nlc_kept = nlc_f_t = None
     t_debug_8 = log.timer_silent(*time0)[2]
     veff1_0 = vxc1[1:]
     veff1_1 = (f1oo[1:] + fxcz1[1:] + k1ao[1:] * 2) * 2  # *2 for dmz1doo+dmz1oo.T
@@ -553,7 +559,34 @@ def _raise_if_nlc(td_obj, what):
             '(mf.nlc = False) the functional is a different one.')
 
 
-def _vv10_terms(td_grad, dms, with_vxc=False, kept=None):
+def _vv10_f_t(gs, rho_t, gamma_t):
+    '''f_rho_t, f_gamma_t [ntrial,ngrids] of the trial densities rho_t, gamma_t
+    [ntrial,ngrids] on the points of gs (hessian.rks.get_nlc_response_ground_state):
+    the response of the VV10 potential (VXC_vv10nlc_hess_eval_f_t)'''
+    import ctypes
+    from gpu4pyscf.hessian.rks import libgdft
+    rho_t = cp.ascontiguousarray(rho_t.reshape(-1, gs.rho_i.size))
+    gamma_t = cp.ascontiguousarray(gamma_t.reshape(-1, gs.rho_i.size))
+    ntrial, ngrids = rho_t.shape
+    f_rho_t = cp.empty((ntrial, ngrids), order='C')
+    f_gamma_t = cp.empty((ntrial, ngrids), order='C')
+    stream = cp.cuda.get_current_stream()
+    args = (gs.grids_coords, gs.grids_weights, gs.rho_i, gs.omega_i, gs.kappa_i,
+            gs.U_i, gs.W_i, gs.A_i, gs.B_i, gs.C_i,
+            gs.domega_drho_i, gs.domega_dgamma_i, gs.dkappa_drho_i,
+            gs.d2omega_drho2_i, gs.d2omega_dgamma2_i, gs.d2omega_drho_dgamma_i,
+            gs.d2kappa_drho2_i, rho_t, gamma_t)
+    err = libgdft.VXC_vv10nlc_hess_eval_f_t(
+        ctypes.cast(stream.ptr, ctypes.c_void_p),
+        ctypes.cast(f_rho_t.data.ptr, ctypes.c_void_p),
+        ctypes.cast(f_gamma_t.data.ptr, ctypes.c_void_p),
+        *[ctypes.cast(x.data.ptr, ctypes.c_void_p) for x in args],
+        ctypes.c_int(ngrids), ctypes.c_int(ntrial))
+    if err != 0:
+        raise RuntimeError('VXC_vv10nlc_hess_eval_f_t failed')
+    return f_rho_t, f_gamma_t
+
+def _vv10_terms(td_grad, dms, with_vxc=False, kept=None, f_t_kept=None):
     '''The VV10 terms of the gradients of excitation energies whose kernel leaves
     VV10 out (exclude_nlc). The orbital energies still come from the ground-state
     Fock matrix with the VV10 potential, so the orbital response (the Z-vector,
@@ -569,11 +602,12 @@ def _vv10_terms(td_grad, dms, with_vxc=False, kept=None):
     ground-state VV10 potential, otherwise None.
 
     kept: a list that keeps the ground-state part of the VV10 response between
-    calls (hessian.rks.get_nlc_response_ground_state).
+    calls (hessian.rks.get_nlc_response_ground_state). f_t_kept: a list to which
+    the responses at the points of the mask, (f_rho_t, f_gamma_t) [nset,ngrids]
+    (_vv10_f_t), are appended.
     '''
-    import ctypes
     from gpu4pyscf.dft import xc_deriv
-    from gpu4pyscf.hessian.rks import get_nlc_response_ground_state, libgdft
+    from gpu4pyscf.hessian.rks import get_nlc_response_ground_state
     mol = td_grad.mol
     mf = td_grad.base._scf
     ni = mf._numint
@@ -585,7 +619,6 @@ def _vv10_terms(td_grad, dms, with_vxc=False, kept=None):
     _sorted_mol = opt._sorted_mol
     nao = _sorted_mol.nao
     ngrids_full = grids.coords.shape[0]
-    ngrids = gs.grids_coords.shape[0]
     on = cp.nonzero(gs.rho_nonzero_mask)[0]
     dms = opt.sort_orbitals(cp.asarray(dms).reshape(-1, nao, nao), axis=[1, 2])
     nset = len(dms)
@@ -618,22 +651,9 @@ def _vv10_terms(td_grad, dms, with_vxc=False, kept=None):
     nabla_rho_t = rho_t[:, 1:4]
     # The factor of 2 before the gamma_j^t term in equation (22)
     gamma_t = 2 * contract('dg,tdg->tg', gs.nabla_rho_i, nabla_rho_t)
-    rho_t = cp.ascontiguousarray(rho_t[:, 0])
-    gamma_t = cp.ascontiguousarray(gamma_t)
-    f_rho_t = cp.empty((nset, ngrids), order='C')
-    f_gamma_t = cp.empty((nset, ngrids), order='C')
-    stream = cp.cuda.get_current_stream()
-    args = (gs.grids_coords, gs.grids_weights, gs.rho_i, gs.omega_i, gs.kappa_i,
-            gs.U_i, gs.W_i, gs.A_i, gs.B_i, gs.C_i,
-            gs.domega_drho_i, gs.domega_dgamma_i, gs.dkappa_drho_i,
-            gs.d2omega_drho2_i, gs.d2omega_dgamma2_i, gs.d2omega_drho_dgamma_i,
-            gs.d2kappa_drho2_i, rho_t, gamma_t)
-    libgdft.VXC_vv10nlc_hess_eval_f_t(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
-        ctypes.cast(f_rho_t.data.ptr, ctypes.c_void_p),
-        ctypes.cast(f_gamma_t.data.ptr, ctypes.c_void_p),
-        *[ctypes.cast(x.data.ptr, ctypes.c_void_p) for x in args],
-        ctypes.c_int(ngrids), ctypes.c_int(nset))
+    f_rho_t, f_gamma_t = _vv10_f_t(gs, rho_t[:, 0], gamma_t)
+    if f_t_kept is not None:
+        f_t_kept.append((f_rho_t, f_gamma_t))
     rho_t = gamma_t = None
     wv = cp.zeros((nset, 4, ngrids_full))
     wv[:, 0][:, on] = f_rho_t * gs.grids_weights
@@ -853,40 +873,55 @@ def _grid_response(td_grad, dm0, dmP, dmT, singlet=True):
     return de.get()
 
 def _vv10_f_t_source(gs, rho_t, gamma_t):
-    '''For the trial density (rho_t, gamma_t) on the points of gs
-    (hessian.rks.get_nlc_response_ground_state): the response f_rho_t, f_gamma_t
-    of the VV10 potential (as in _vv10_terms), and S_i = sum_j w_j d(rho_i rho_j
-    Phi_ij)/dq_j q_t,j, the change of the pair sums of point i with the density at
-    the other point of each pair alone. One call of the kernel on two copies of
-    the points: the second copy as they are, the first without trial density and
-    with zero derivatives of kappa and omega there, so that the sums over the
-    pairs of a point of the first copy have the derivatives at the other point
-    alone (pyscf.grad.tdrks._vv10_f_t_source).'''
+    '''S_i = sum_j w_j d(rho_i rho_j Phi_ij)/dq_j q_t,j on the points of gs
+    (hessian.rks.get_nlc_response_ground_state) for the trial density q_t =
+    (rho_t, gamma_t): the change of the pair sums of point i with the density at
+    the other point of each pair alone, rho_i times the response of _vv10_f_t
+    with the derivatives at the other point alone
+    (VXC_vv10nlc_hess_eval_f_t_source, each pair once; as
+    pyscf.grad.tdrks._vv10_f_t_source). A compiled library without that kernel:
+    _vv10_f_t_source_two_copies.'''
     import ctypes
     from gpu4pyscf.hessian.rks import libgdft
+    if not hasattr(libgdft, 'VXC_vv10nlc_hess_eval_f_t_source'):
+        # a compiled library without the kernel
+        return _vv10_f_t_source_two_copies(gs, rho_t, gamma_t)
+    w_rho = gs.grids_weights * gs.rho_i
+    a = cp.ascontiguousarray(gs.grids_weights * rho_t)
+    b = cp.ascontiguousarray(w_rho * (gs.domega_drho_i * rho_t + gs.domega_dgamma_i * gamma_t))
+    c = cp.ascontiguousarray(w_rho * gs.dkappa_drho_i * rho_t)
+    F = cp.empty(gs.rho_i.size)
+    stream = cp.cuda.get_current_stream()
+    args = (cp.ascontiguousarray(gs.grids_coords), cp.ascontiguousarray(gs.omega_i),
+            cp.ascontiguousarray(gs.kappa_i), a, b, c)
+    err = libgdft.VXC_vv10nlc_hess_eval_f_t_source(
+        ctypes.cast(stream.ptr, ctypes.c_void_p),
+        ctypes.cast(F.data.ptr, ctypes.c_void_p),
+        *[ctypes.cast(x.data.ptr, ctypes.c_void_p) for x in args],
+        ctypes.c_int(F.size))
+    if err != 0:
+        raise RuntimeError('VXC_vv10nlc_hess_eval_f_t_source failed')
+    return gs.rho_i * F
+
+def _vv10_f_t_source_two_copies(gs, rho_t, gamma_t):
+    '''S of _vv10_f_t_source from the kernel of _vv10_f_t on two copies of the
+    points: the second copy as they are, the first without trial density and
+    with zero derivatives of kappa and omega there, so that the sums over the
+    pairs of a point of the first copy have the derivatives at the other point
+    alone. (2n)^2 ordered pairs, half of them zero by construction.'''
+    from types import SimpleNamespace
     n = gs.rho_i.size
     zero = cp.zeros(n)
     def two(x, first=None):
         return cp.ascontiguousarray(cp.concatenate((x if first is None else first, x)))
-    coords = cp.ascontiguousarray(cp.concatenate((gs.grids_coords, gs.grids_coords)))
-    args = (coords, two(gs.grids_weights), two(gs.rho_i), two(gs.omega_i), two(gs.kappa_i),
-            two(gs.U_i), two(gs.W_i), two(gs.A_i), two(gs.B_i), two(gs.C_i),
-            two(gs.domega_drho_i, zero), two(gs.domega_dgamma_i, zero),
-            two(gs.dkappa_drho_i, zero), two(gs.d2omega_drho2_i),
-            two(gs.d2omega_dgamma2_i), two(gs.d2omega_drho_dgamma_i),
-            two(gs.d2kappa_drho2_i), two(rho_t, zero), two(gamma_t, zero))
-    f_rho_t = cp.empty(2*n)
-    f_gamma_t = cp.empty(2*n)
-    stream = cp.cuda.get_current_stream()
-    err = libgdft.VXC_vv10nlc_hess_eval_f_t(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
-        ctypes.cast(f_rho_t.data.ptr, ctypes.c_void_p),
-        ctypes.cast(f_gamma_t.data.ptr, ctypes.c_void_p),
-        *[ctypes.cast(x.data.ptr, ctypes.c_void_p) for x in args],
-        ctypes.c_int(2*n), ctypes.c_int(1))
-    if err != 0:
-        raise RuntimeError('VXC_vv10nlc_hess_eval_f_t failed')
-    return f_rho_t[n:], f_gamma_t[n:], gs.rho_i * f_rho_t[:n]
+    copies = SimpleNamespace(**{key: two(getattr(gs, key)) for key in (
+        'grids_coords', 'grids_weights', 'rho_i', 'omega_i', 'kappa_i', 'U_i', 'W_i',
+        'A_i', 'B_i', 'C_i', 'd2omega_drho2_i', 'd2omega_dgamma2_i',
+        'd2omega_drho_dgamma_i', 'd2kappa_drho2_i')})
+    for key in ('domega_drho_i', 'domega_dgamma_i', 'dkappa_drho_i'):
+        setattr(copies, key, two(getattr(gs, key), zero))
+    f_rho_t = _vv10_f_t(copies, two(rho_t, zero), two(gamma_t, zero))[0][0]
+    return gs.rho_i * f_rho_t[:n]
 
 def _vv10_pair_motion(gs, own, coefs, natm):
     '''sum_g c_g dX_g/dR_B [natm,3] for the pair sums X = E, U, W of the points of
@@ -937,7 +972,7 @@ def _vv10_pair_motion(gs, own, coefs, natm):
         euw = None
     return de
 
-def _vv10_grid_response(td_grad, dmP, kept=None):
+def _vv10_grid_response(td_grad, dmP, kept=None, f_t=None):
     '''The grid response of the VV10 terms of the gradients (exclude_nlc), [natm,3]
     on the host: of the ground-state VV10 energy and of int v_nlc[rho0] rho_P,
     rho_P the relaxed difference density (total) of dmP, on mf.nlcgrids. With the
@@ -955,11 +990,13 @@ def _vv10_grid_response(td_grad, dmP, kept=None):
         distances of the pairs: sum_g w_g [(rho_g / 2 + rho_P,g) dE_g
                                            + rho_g (dkappa_g dU_g + domega_g dW_g)]
 
-    f_t: the response of f to q_P (the VV10 kernel); S_g: the change of the pair
-    sums with q_P at the other point of each pair (_vv10_f_t_source); dkappa,
-    domega: the changes of kappa and omega with q_P; dE, dU, dW: those of the pair
-    sums with the motion of the points (_vv10_pair_motion). As in pyscf.grad.tdrks.
-    kept: as in _vv10_terms.'''
+    f_t: the response of f to q_P (the VV10 kernel), given as (f_rho_t, f_gamma_t)
+    on the points of the mask when the caller has it (grad_elec, from
+    _vv10_terms), otherwise from _vv10_f_t; S_g: the change of the pair sums with
+    q_P at the other point of each pair (_vv10_f_t_source); dkappa, domega: the
+    changes of kappa and omega with q_P; dE, dU, dW: those of the pair sums with
+    the motion of the points (_vv10_pair_motion). As in pyscf.grad.tdrks. kept:
+    as in _vv10_terms.'''
     from gpu4pyscf.hessian.rks import get_nlc_response_ground_state
     mol = td_grad.mol
     mf = td_grad.base._scf
@@ -1020,7 +1057,10 @@ def _vv10_grid_response(td_grad, dmP, kept=None):
     dgammaP = 2 * (contract('dxg,xg->dg', drho0[:, 1:4], rhoP[1:4])
                    + contract('dxg,xg->dg', drhoP[:, 1:4], nabla_rho))
     with logger.Progress(td_grad, 'VV10 pair kernels, grid response', 0):
-        f_rho_t, f_gamma_t, S = _vv10_f_t_source(gs, rhoP[0], gammaP)
+        if f_t is None:
+            f_t = [x[0] for x in _vv10_f_t(gs, rhoP[0], gammaP)]
+        f_rho_t, f_gamma_t = f_t
+        S = _vv10_f_t_source(gs, rhoP[0], gammaP)
         f_rho = beta + gs.E_i + rho * (gs.dkappa_drho_i * gs.U_i + gs.domega_drho_i * gs.W_i)
         f_gamma = gs.f_gamma_i
 
