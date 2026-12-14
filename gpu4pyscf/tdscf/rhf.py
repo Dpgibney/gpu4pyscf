@@ -391,8 +391,16 @@ class TDBase(lib.StreamObject):
     deg_eia_thresh        = tdhf_cpu.TDBase.deg_eia_thresh
     # Avoid computing NLC response in TDDFT
     exclude_nlc = True
+    # The kernel's own guess holds the excitations of at least min_guess
+    # orbital-energy gaps (with their degenerate partners), and the solvers
+    # follow them all (RHF and UHF, TDA and TDDFT). One gap alone can lie in
+    # another irrep than the lowest root, and the trial space then stays in
+    # its irrep. Caffeine (Cs), wB97M-V/def2-SVP, nstates = 1: from HOMO->LUMO
+    # (pi->pi*, A') the solver returned S2 (5.3559 eV, A') as converged, at
+    # Davidson block 20 too; from five gaps S1 (4.9616 eV, n->pi*, A'').
+    min_guess = 5
 
-    _keys = {'cphf_grids'}.union(tdhf_cpu.TDBase._keys)
+    _keys = {'cphf_grids', 'min_guess'}.union(tdhf_cpu.TDBase._keys)
 
     __init__ = tdhf_cpu.TDBase.__init__
 
@@ -648,7 +656,7 @@ class TDA(TDBase):
         x0sym = None
         if x0 is None:
             if self.xy is None:
-                x0 = self.init_guess()
+                x0 = self.init_guess(nstates=max(self.nstates, self.min_guess))
             else: # Reuse the previous step for initial guess 
                 x0 = self.xy
 
@@ -815,7 +823,7 @@ class TDHF(TDBase):
         x0sym = None
         if x0 is None:
             if self.xy is None:
-                x0 = self.init_guess()
+                x0 = self.init_guess(nstates=max(self.nstates, self.min_guess))
             else: # Reuse the previous step for initial guess 
                 x0 = self.xy
 
