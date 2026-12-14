@@ -85,7 +85,17 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     ni = mf._numint
     ni.libxc.test_deriv_order(mf.xc, 3, raise_error=True)
     omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, mol.spin)
+    with_nlc = _check_nlc(td_grad)
     f1vo, f1oo, vxc1, k1ao = _contract_xc_kernel(td_grad, mf.xc, dmxpy, dmzoo, True, True, singlet)
+    nlc_kept = []
+    if with_nlc:
+        # The VV10 response of the difference density (of the total density
+        # 2 dmzoo, as f1oo) and the derivatives of the ground-state VV10
+        # potential (as vxc1), see _vv10_terms
+        f1oo_nlc, vxc1_nlc = _vv10_terms(td_grad, dmzoo[None] * 2, True, nlc_kept)
+        f1oo += f1oo_nlc[0]
+        vxc1[1:] += vxc1_nlc[1:]
+        f1oo_nlc = vxc1_nlc = None
     t_debug_2 = log.timer_silent(*time0)[2]
     with_k = ni.libxc.is_hybrid_xc(mf.xc)
     if with_k:
@@ -186,7 +196,10 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
         assert getattr(mf, 'with_solvent', None) is None, 'with_solvent is not supported for ris-approximated Z-vector solver'
     else:
         log.note('Use standard Z-vector solver')
-        vresp = td_grad.base.gen_response(singlet=None, hermi=1)
+        # The orbital response of the ground state has the VV10 kernel whether
+        # or not the excitation energies have it (exclude_nlc)
+        with lib.temporary_env(td_grad.base, exclude_nlc=False):
+            vresp = td_grad.base.gen_response(singlet=None, hermi=1)
 
     def fvind(x):
         x = orbv.dot(x.reshape(nvir,nocc)) * 2 # *2 for double occupency
@@ -289,6 +302,11 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     time1 = log.timer('2e AO integral derivatives', *time1)
 
     fxcz1 = _contract_xc_kernel(td_grad, mf.xc, z1aoS*.5, None, False, False, True)[0]
+    if with_nlc:
+        # the VV10 response of the orbital response (of the total density
+        # z1aoS, as fxcz1)
+        fxcz1 += _vv10_terms(td_grad, z1aoS.view(cp.ndarray)[None], False, nlc_kept)[0][0]
+    nlc_kept = None
     t_debug_8 = log.timer_silent(*time0)[2]
     veff1_0 = vxc1[1:]
     veff1_1 = (f1oo[1:] + fxcz1[1:] + k1ao[1:] * 2) * 2  # *2 for dmz1doo+dmz1oo.T
@@ -493,6 +511,144 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None,
         k1ao = opt.unsort_orbitals(k1ao, axis=[1, 2])
 
     return f1vo, f1oo, v1ao, k1ao
+
+
+def _check_nlc(td_grad):
+    '''Whether the gradients take the VV10 terms of _vv10_terms. Raises where the
+    excitation energies have the VV10 kernel (exclude_nlc = False): the terms of
+    that kernel (its derivatives) are not implemented.'''
+    if not td_grad.base._scf.do_nlc():
+        return False
+    if not td_grad.base.exclude_nlc:
+        raise NotImplementedError(
+            'TDDFT gradients with the VV10 kernel in the excitation energies '
+            '(exclude_nlc = False) are not implemented. With exclude_nlc = True '
+            '(the default), the gradients include the VV10 terms of the '
+            'ground-state Fock matrix.')
+    return True
+
+
+def _vv10_terms(td_grad, dms, with_vxc=False, kept=None):
+    '''The VV10 terms of the gradients of excitation energies whose kernel leaves
+    VV10 out (exclude_nlc). The orbital energies still come from the ground-state
+    Fock matrix with the VV10 potential, so the orbital response (the Z-vector,
+    its right-hand side, the energy-weighted density) and the derivative of that
+    Fock matrix, contracted with the relaxed density, have VV10 terms; the VV10
+    kernel's own derivative does not enter. On mf.nlcgrids, in the form of
+    _contract_xc_kernel's f1oo and v1ao:
+
+    Returns (f, v1ao): f[k,0] the VV10 response matrix of the total density
+    change dms[k] (symmetric) and f[k,1:] its AO derivatives, with the minus sign
+    of the nuclear derivatives (the response potential as
+    hessian.rks.nr_rks_fnlc_mo); with_vxc, v1ao[1:] the AO derivatives of the
+    ground-state VV10 potential, otherwise None.
+
+    kept: a list that keeps the ground-state part of the VV10 response between
+    calls (hessian.rks.get_nlc_response_ground_state).
+    '''
+    import ctypes
+    from gpu4pyscf.dft import xc_deriv
+    from gpu4pyscf.hessian.rks import get_nlc_response_ground_state, libgdft
+    mol = td_grad.mol
+    mf = td_grad.base._scf
+    ni = mf._numint
+    mo_coeff = cp.asarray(mf.mo_coeff)
+    mo_occ = cp.asarray(mf.mo_occ)
+    gs = get_nlc_response_ground_state(mf, mol, mo_coeff, mo_occ, kept)
+    grids = gs.grids
+    opt = gs.opt
+    _sorted_mol = opt._sorted_mol
+    nao = _sorted_mol.nao
+    ngrids_full = grids.coords.shape[0]
+    ngrids = gs.grids_coords.shape[0]
+    on = cp.nonzero(gs.rho_nonzero_mask)[0]
+    dms = opt.sort_orbitals(cp.asarray(dms).reshape(-1, nao, nao), axis=[1, 2])
+    nset = len(dms)
+
+    # rho and nabla rho of the dms (and of the ground state) on all points
+    rho_t = cp.empty((nset, 4, ngrids_full))
+    if with_vxc:
+        mo_sorted = opt.sort_orbitals(mo_coeff, axis=[mo_coeff.ndim-2])
+        rho0 = cp.empty((4, ngrids_full))
+    g1 = 0
+    for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, deriv=1):
+        g0, g1 = g1, g1 + weight.size
+        for k in range(nset):
+            rho_t[k, :, g0:g1] = numint.eval_rho(
+                _sorted_mol, ao, dms[k][idx[:, None], idx], xctype='GGA', hermi=1)
+        if with_vxc:
+            if mo_sorted.ndim == 2:
+                rho0[:, g0:g1] = numint.eval_rho2(
+                    _sorted_mol, ao, mo_sorted[idx, :], mo_occ, None, 'GGA')
+            else:
+                rho0[:, g0:g1] = numint.eval_rho2(
+                    _sorted_mol, ao, mo_sorted[0, idx, :], mo_occ[0], None, 'GGA')
+                rho0[:, g0:g1] += numint.eval_rho2(
+                    _sorted_mol, ao, mo_sorted[1, idx, :], mo_occ[1], None, 'GGA')
+    assert g1 == ngrids_full
+    dms = None
+
+    # the response potentials on the points of the mask (as nr_rks_fnlc_mo)
+    rho_t = rho_t[:, :, on]
+    nabla_rho_t = rho_t[:, 1:4]
+    # The factor of 2 before the gamma_j^t term in equation (22)
+    gamma_t = 2 * contract('dg,tdg->tg', gs.nabla_rho_i, nabla_rho_t)
+    rho_t = cp.ascontiguousarray(rho_t[:, 0])
+    gamma_t = cp.ascontiguousarray(gamma_t)
+    f_rho_t = cp.empty((nset, ngrids), order='C')
+    f_gamma_t = cp.empty((nset, ngrids), order='C')
+    stream = cp.cuda.get_current_stream()
+    args = (gs.grids_coords, gs.grids_weights, gs.rho_i, gs.omega_i, gs.kappa_i,
+            gs.U_i, gs.W_i, gs.A_i, gs.B_i, gs.C_i,
+            gs.domega_drho_i, gs.domega_dgamma_i, gs.dkappa_drho_i,
+            gs.d2omega_drho2_i, gs.d2omega_dgamma2_i, gs.d2omega_drho_dgamma_i,
+            gs.d2kappa_drho2_i, rho_t, gamma_t)
+    libgdft.VXC_vv10nlc_hess_eval_f_t(
+        ctypes.cast(stream.ptr, ctypes.c_void_p),
+        ctypes.cast(f_rho_t.data.ptr, ctypes.c_void_p),
+        ctypes.cast(f_gamma_t.data.ptr, ctypes.c_void_p),
+        *[ctypes.cast(x.data.ptr, ctypes.c_void_p) for x in args],
+        ctypes.c_int(ngrids), ctypes.c_int(nset))
+    rho_t = gamma_t = None
+    wv = cp.zeros((nset, 4, ngrids_full))
+    wv[:, 0][:, on] = f_rho_t * gs.grids_weights
+    wv[:, 1:4][:, :, on] = 2 * (contract('dg,tg->tdg', gs.nabla_rho_i, f_gamma_t)
+                                + nabla_rho_t * gs.f_gamma_i) * gs.grids_weights
+    f_rho_t = f_gamma_t = nabla_rho_t = None
+
+    v1ao = None
+    if with_vxc:
+        if numint.libxc.is_nlc(mf.xc):
+            xc_code = mf.xc
+        else:
+            xc_code = mf.nlc
+        nlc_pars = ni.nlc_coeff(xc_code)[0][0]
+        vxc = numint._vv10nlc(rho0, grids.coords, grids.weights, nlc_pars, memo=ni)[1]
+        vv_vxc = xc_deriv.transform_vxc(rho0, vxc, 'GGA', spin=0)
+        rho0 = vxc = None
+        v1ao = cp.zeros((4, nao, nao))
+
+    # their matrices and the AO derivatives of these
+    f = cp.zeros((nset, 4, nao, nao))
+    shls_slice = (0, mol.nbas)
+    ao_loc = mol.ao_loc_nr()
+    g1 = 0
+    for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, deriv=2):
+        g0, g1 = g1, g1 + weight.size
+        for k in range(nset):
+            _gga_eval_mat_(_sorted_mol, f[k], ao, wv[k, :, g0:g1].copy(), idx,
+                           shls_slice, ao_loc)
+        if with_vxc:
+            _gga_eval_mat_(_sorted_mol, v1ao, ao, vv_vxc[:, g0:g1] * weight, idx,
+                           shls_slice, ao_loc)
+    assert g1 == ngrids_full
+    # - sign because nabla_X = -nabla_x
+    f[:, 1:] *= -1
+    f = opt.unsort_orbitals(f, axis=[2, 3])
+    if with_vxc:
+        v1ao[1:] *= -1
+        v1ao = opt.unsort_orbitals(v1ao, axis=[1, 2])
+    return f, v1ao
 
 
 def _lda_eval_mat_(mol, vmat, ao, wv, mask, shls_slice, ao_loc):

@@ -204,6 +204,54 @@ def _check_grad(mol, xc, tol=1e-5, lindep=1.0e-12, disp=None, tda=False, method=
     return grad_gpu
 
 
+def _wb97mv_td(mol, tda=True, singlet=True, state=1, grids=None):
+    """The total energy of an excited state of wB97M-V; without grids also its
+    gradient and the grids (points and weights), with grids on those, kept as
+    they are. With exclude_nlc = True (the default) the excitation energies
+    have no VV10 kernel; the ground-state energy has the VV10 energy."""
+    mf = dft.UKS(mol, xc="wb97m-v").to_gpu()
+    mf.grids.atom_grid = (99, 590)
+    mf.nlcgrids.atom_grid = (50, 194)
+    if grids is not None:
+        for g, (coords, weights) in zip((mf.grids, mf.nlcgrids), grids):
+            g.coords = coords.copy()
+            g.weights = weights.copy()
+    mf.conv_tol = 1e-12
+    mf.kernel()
+    td = mf.TDA() if tda else mf.TDDFT()
+    td.nstates = 3
+    # The differences at h = 1e-3 need the energies to ~1e-10 Eh: TDDFT
+    # converged to 1e-7 left one 2e-9 off (H2O+)
+    td.conv_tol = 1e-9
+    td.kernel()
+    e = mf.e_tot + td.e[state - 1]
+    if grids is not None:
+        return e
+    grids = [(g.coords, g.weights) for g in (mf.grids, mf.nlcgrids)]
+    return e, td.nuc_grad_method().kernel(state=state), grids
+
+
+def _check_vv10_grad(mol, tda=True, singlet=True, coords=((0, 2), (1, 1)), h=1e-3, tol=1e-6):
+    """The analytic excited-state gradient of wB97M-V against central finite
+    differences of the total energy (h in Bohr) on the grids of the reference
+    geometry. The excited-state gradients have no grid response: they are the
+    derivatives of the energy on fixed grids. Against differences on grids
+    that move with the atoms they are off by that response, which can be
+    large: 6e-4 Eh/Bohr for O in the first excited state of H2O+ (UKS, B3LYP,
+    (99,590) grids)."""
+    e, g, grids = _wb97mv_td(mol, tda, singlet)
+    x0 = mol.atom_coords()
+    for ia, ix in coords:
+        e_pm = []
+        for s in (1, -1):
+            x = x0.copy()
+            x[ia, ix] += s * h
+            pmol = mol.set_geom_(x, unit="Bohr", inplace=False)
+            e_pm.append(_wb97mv_td(pmol, tda, singlet, grids=grids))
+        assert abs(g[ia, ix] - (e_pm[0] - e_pm[1]) / (2 * h)) < tol
+    return g
+
+
 class KnownValues(unittest.TestCase):
     @unittest.skipIf(num_devices > 1, '')
     def test_grad_b3lyp_tda_spinconserving_ecp_cpu(self):
@@ -262,6 +310,28 @@ class KnownValues(unittest.TestCase):
 
     # def test_grad_tpss_tddft_spinconserving_numerical(self):
     #     _check_grad(mol, xc="tpss", tol=1e-4, lindep=1.0e-6, tda=False, method="numerical")
+
+    # The gradients of VV10 functionals: the VV10 potential of the ground-state
+    # Fock matrix, and excitation energies without the VV10 kernel
+    # (exclude_nlc = True), as for RKS
+    @pytest.mark.slow
+    def test_grad_wb97mv_tda_spinconserving_numerical(self):
+        _check_vv10_grad(mol, tda=True)
+
+    @pytest.mark.slow
+    def test_grad_wb97mv_tddft_spinconserving_numerical(self):
+        _check_vv10_grad(mol, tda=False)
+
+    def test_vv10_kernel_follows_exclude_nlc(self):
+        # The UKS response had the VV10 kernel whatever exclude_nlc said
+        mf = dft.UKS(mol, xc="wb97m-v").to_gpu()
+        mf.grids.atom_grid = (50, 194)
+        mf.nlcgrids.atom_grid = (26, 110)
+        mf.kernel()
+        e = mf.TDA().run(nstates=3, conv_tol=1e-7).e
+        mf.nlc = False
+        e_ref = mf.TDA().run(nstates=3, conv_tol=1e-7).e
+        assert abs(e - e_ref).max() < 1e-7
 
 
 if __name__ == "__main__":

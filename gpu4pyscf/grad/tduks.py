@@ -107,8 +107,18 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, mol.spin)
     # dm0 = mf.make_rdm1(mo_coeff, mo_occ), but it is not used when computing
     # fxc since rho0 is passed to fxc function.
+    with_nlc = tdrks._check_nlc(td_grad)
     f1vo, f1oo, vxc1, k1ao = _contract_xc_kernel(
         td_grad, mf.xc, cp.stack((dmxpya, dmxpyb)), cp.stack((dmzooa, dmzoob)), True, True)
+    nlc_kept = []
+    if with_nlc:
+        # As in tdrks.grad_elec. VV10 is a functional of the total density:
+        # its response to the difference density and its ground-state
+        # potential are the same for both spins.
+        f1oo_nlc, vxc1_nlc = tdrks._vv10_terms(td_grad, (dmzooa + dmzoob)[None], True, nlc_kept)
+        f1oo += f1oo_nlc[0]
+        vxc1[:, 1:] += vxc1_nlc[1:]
+        f1oo_nlc = vxc1_nlc = None
     with_k = ni.libxc.is_hybrid_xc(mf.xc)
     if with_k:
         vj0, vk0 = mf.get_jk(mol, cp.stack((dmzooa, dmzoob)), hermi=0)
@@ -178,7 +188,10 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
         veff0moma = cp.zeros((nmoa, nmoa))
         veff0momb = cp.zeros((nmob, nmob))
 
-    vresp = td_grad.base.gen_response(hermi=1)
+    # The orbital response of the ground state has the VV10 kernel whether or
+    # not the excitation energies have it (exclude_nlc)
+    with lib.temporary_env(td_grad.base, exclude_nlc=False):
+        vresp = td_grad.base.gen_response(hermi=1)
 
     def fvind(x):
         dm1 = cp.empty((2, nao, nao))
@@ -314,6 +327,13 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     time1 = log.timer('2e AO integral derivatives', *time1)
 
     fxcz1 = _contract_xc_kernel(td_grad, mf.xc, z1ao, None, False, False)[0]
+    if with_nlc:
+        # the VV10 response of the orbital response (of the total density of
+        # the symmetric parts of z1ao, as fxcz1)
+        dmz = z1ao[0] + z1ao[1]
+        fxcz1 += tdrks._vv10_terms(td_grad, ((dmz + dmz.T) * .5)[None], False, nlc_kept)[0][0]
+        dmz = None
+    nlc_kept = None
 
     veff1_0 = vxc1[:, 1:]
     veff1_1 = (f1oo[:, 1:] + fxcz1[:, 1:] + k1ao[:, 1:] * 2) * 2  # *2 for dmz1doo+dmz1oo.T

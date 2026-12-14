@@ -153,7 +153,7 @@ class CasidaTDDFT(TDDFT):
         x0sym = None
         if x0 is None:
             if self.xy is None:
-                x0 = self.init_guess()
+                x0 = self.init_guess(nstates=max(self.nstates, self.min_guess))
             else: # Reuse the previous step for initial guess 
                 x0 = self.xy
 
