@@ -306,6 +306,13 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
         # the VV10 response of the orbital response (of the total density
         # z1aoS, as fxcz1)
         fxcz1 += _vv10_terms(td_grad, z1aoS.view(cp.ndarray)[None], False, nlc_kept)[0][0]
+    de_grid = None
+    if td_grad.grid_response:
+        t_grid = log.init_timer()
+        de_grid = _grid_response(td_grad, oo0, dmz1doo, dmxpy, singlet)
+        if with_nlc:
+            de_grid += _vv10_grid_response(td_grad, dmz1doo, nlc_kept)
+        log.timer('grid response', *t_grid)
     nlc_kept = None
     t_debug_8 = log.timer_silent(*time0)[2]
     veff1_0 = vxc1[1:]
@@ -320,6 +327,8 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     dveff1_1 = rhf_grad.contract_h1e_dm(mol, veff1_1, oo0, hermi=1) * .25
     dveff1_2 = rhf_grad.contract_h1e_dm(mol, veff1_2, dmxpy, hermi=0) * 2
     de += dveff1_0 + dveff1_1 + dveff1_2
+    if de_grid is not None:
+        de += de_grid
     if atmlst is not None:
         de = de[atmlst]
     t_debug_9 = log.timer_silent(*time0)[2]
@@ -388,7 +397,9 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None,
         fmat_, ao_deriv = _gga_eval_mat_, 2
     elif xctype == "MGGA":
         fmat_, ao_deriv = _mgga_eval_mat_, 2
-        logger.warn(td_grad, "TDRKS-MGGA Gradients may be inaccurate due to grids response")
+        if not getattr(td_grad, 'grid_response', False):
+            logger.warn(td_grad, "TDRKS-MGGA Gradients may be inaccurate due to grids response "
+                        "(grid_response = True adds it)")
     else:
         raise NotImplementedError(f"td-rks for functional {xc_code}")
 
@@ -651,6 +662,373 @@ def _vv10_terms(td_grad, dms, with_vxc=False, kept=None):
     return f, v1ao
 
 
+# The grid response (td_grad.grid_response), as in pyscf.grad.tdrks. The XC
+# terms of the gradients above are the derivatives, on fixed grids, of a sum
+# over the points sum_g w_g G(r_g): with the relaxed difference density rho_P
+# (total, of dmz1doo) and the transition density of X+Y,
+#
+#   RKS singlet: G = e_xc[rho0] + v_xc rho_P + rho_T f_xc rho_T, rho_T = 2 rho[dmxpy]
+#   RKS triplet: G = e_xc[rho0] + v_xc rho_P + rho_T f_t rho_T, rho_T = rho[dmxpy]
+#   UKS:         G = e_xc[rho0] + sum_s v_s rho_P,s + sum_st rho_T,s f_st rho_T,t
+#
+# (products over the components of the densities that the functional takes:
+# rho, nabla rho, tau; f_t the triplet kernel of _contract_xc_kernel; rho_P,s =
+# rho[dmz1doo_s] / 2 for UKS), and the VV10 terms those of the ground-state VV10
+# energy and of int v_nlc[rho0] rho_P (exclude_nlc). The points of an atom's grid
+# move with it and the Becke weights depend on all atom positions, which adds
+# sum_g dw_g/dR_A G(r_g) and, for the points of atom A, sum_g w_g nabla G(r_g).
+
+_D2 = ((4, 5, 6), (5, 7, 8), (6, 8, 9))  # the AO second derivatives d_d d_x
+
+def _dense(dm):
+    dm = cp.asarray(dm)
+    if type(dm) is not cp.ndarray:  # tag_array
+        dm = dm.view(cp.ndarray)
+    return dm
+
+def _rho_motion(ao, dm, xctype):
+    '''rho [ncomp,ng] of the symmetric dm on the points of ao ([ncomp_ao,nao,ng],
+    to second derivatives for GGA and MGGA, first for LDA), and its derivatives
+    with respect to the position of the points, drho [3,ncomp,ng]'''
+    def dot(a, b):
+        return (a * b).sum(axis=0)
+    c0 = dm.dot(ao[0])
+    if xctype == 'LDA':
+        rho = dot(ao[0], c0)[None]
+        drho = cp.stack([dot(ao[1+d], c0) for d in range(3)])[:, None] * 2
+        return rho, drho
+    ncomp = 5 if xctype == 'MGGA' else 4
+    ng = ao.shape[2]
+    c = [c0] + [dm.dot(ao[1+x]) for x in range(3)]
+    rho = cp.empty((ncomp, ng))
+    drho = cp.empty((3, ncomp, ng))
+    rho[0] = dot(ao[0], c0)
+    for x in range(3):
+        rho[1+x] = dot(ao[1+x], c0) * 2
+    drho[:, 0] = rho[1:4]
+    for d in range(3):
+        for x in range(3):
+            drho[d, 1+x] = (dot(ao[_D2[d][x]], c0) + dot(ao[1+d], c[1+x])) * 2
+    if xctype == 'MGGA':
+        rho[4] = (dot(ao[1], c[1]) + dot(ao[2], c[2]) + dot(ao[3], c[3])) * .5
+        for d in range(3):
+            drho[d, 4] = (dot(ao[_D2[d][0]], c[1]) + dot(ao[_D2[d][1]], c[2])
+                          + dot(ao[_D2[d][2]], c[3]))
+    return rho, drho
+
+def _add_point_motion_(de, own, wdG):
+    '''de[A] += the sum of wdG [3,ng] over the points of atom A (own: the atoms of
+    the points, -1 for padding)'''
+    sel = own >= 0
+    own = own[sel]
+    for x in range(3):
+        de[:, x] += cp.bincount(own, weights=wdG[x, sel], minlength=de.shape[0])
+    return de
+
+def _weight_motion(mol, grids, G):
+    '''sum_g dw_g/dR_A G_g [natm,3] over the points of grids, in batches'''
+    from gpu4pyscf.hessian.rks import get_dweight_dA
+    from gpu4pyscf.lib.cupy_helper import get_avail_mem
+    natm = mol.natm
+    ngrids = G.size
+    # get_dweight_dA takes about 6 natm doubles per point
+    blksize = int(get_avail_mem() * .1 / (6 * natm * 8))
+    blksize = max(256, blksize // 256 * 256)
+    de = cp.zeros((natm, 3))
+    for g0 in range(0, ngrids, blksize):
+        g1 = min(g0 + blksize, ngrids)
+        dw = get_dweight_dA(mol, grids, (g0, g1))
+        de += contract('Adg,g->Ad', dw, G[g0:g1])
+        dw = None
+    return de
+
+def _grid_response(td_grad, dm0, dmP, dmT, singlet=True):
+    '''The grid response of the semilocal XC terms of the gradients, [natm,3] on
+    the host (see the comment above). dm0, dmP, dmT: for RKS (singlet True or
+    False) the density matrix of the ground state, the relaxed difference density
+    matrix (both total) and the transition density matrix of X+Y (dmxpy); for UKS
+    (singlet None) those of each spin, (alpha, beta), dmP[s] = dmz1doo_s / 2.'''
+    mol = td_grad.mol
+    mf = td_grad.base._scf
+    grids = mf.grids
+    ni = mf._numint
+    xc_code = mf.xc
+    xctype = ni._xc_type(xc_code)
+    natm = mol.natm
+    if xctype not in ('LDA', 'GGA', 'MGGA'):
+        return np.zeros((natm, 3))
+    opt = getattr(ni, 'gdftopt', None)
+    if opt is None:
+        ni.build(mol, grids.coords)
+        opt = ni.gdftopt
+    _sorted_mol = opt._sorted_mol
+    nao = _sorted_mol.nao
+    if grids.atm_idx is None or grids.quadrature_weights is None:
+        raise RuntimeError('grid_response needs the atoms and quadrature weights of the '
+                           'grid points (grids.build())')
+    ao_deriv = 1 if xctype == 'LDA' else 2
+    ncomp = {'LDA': 1, 'GGA': 4, 'MGGA': 5}[xctype]
+
+    def prepare(dm):
+        dm = _dense(dm)
+        return opt.sort_orbitals((dm + dm.T) * .5, axis=[0, 1])
+    restricted = singlet is not None
+    if restricted:
+        dms = [prepare(dm) for dm in (dm0, dmP, dmT)]
+    else:
+        dms = [prepare(dm) for dm in (dm0[0], dm0[1], dmP[0], dmP[1], dmT[0], dmT[1])]
+
+    ngrids = grids.weights.size
+    G = cp.empty(ngrids)
+    wdG = cp.empty((3, ngrids))
+    g1 = 0
+    for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv):
+        g0, g1 = g1, g1 + weight.size
+        rho, drho = zip(*[_rho_motion(ao, dm[idx[:, None], idx], xctype) for dm in dms])
+        if singlet:
+            # the functional of the total density
+            rho0, rhoP, rhoT = rho
+            drho0, drhoP, drhoT = drho
+            rhoT = rhoT * 2  # *2 for alpha + beta
+            drhoT = drhoT * 2
+            exc, vxc, fxc, kxc = ni.eval_xc_eff(
+                xc_code, rho0[0] if xctype == 'LDA' else rho0, 3, xctype=xctype, spin=0)[:4]
+            rho_tot = rho0[0]
+        else:
+            if restricted:
+                # RKS triplet: the spin densities of rho0 / 2, rho_P / 2 and the
+                # transition densities t, -t
+                r0, rP, rT = rho
+                d0, dP, dT = drho
+                rho0 = cp.concatenate((r0, r0)) * .5
+                rhoP = cp.concatenate((rP, rP)) * .5
+                rhoT = cp.concatenate((rT, -rT))
+                drho0 = cp.concatenate((d0, d0), axis=1) * .5
+                drhoP = cp.concatenate((dP, dP), axis=1) * .5
+                drhoT = cp.concatenate((dT, -dT), axis=1)
+            else:
+                rho0, rhoP, rhoT = [cp.concatenate(rho[i:i+2]) for i in (0, 2, 4)]
+                drho0, drhoP, drhoT = [cp.concatenate(drho[i:i+2], axis=1) for i in (0, 2, 4)]
+            # spin and component in one index, [2*ncomp,ng]
+            rho_in = rho0.reshape(2, ncomp, -1)
+            exc, vxc, fxc, kxc = ni.eval_xc_eff(
+                xc_code, rho_in[:, 0] if xctype == 'LDA' else rho_in, 3, xctype=xctype,
+                spin=1)[:4]
+            rho_in = None
+            n2 = 2 * ncomp
+            vxc = vxc.reshape(n2, -1)
+            fxc = fxc.reshape(n2, n2, -1)
+            kxc = kxc.reshape(n2, n2, n2, -1)
+            rho_tot = rho0[0] + rho0[ncomp]
+        rho = drho = None
+        fT = contract('xyg,yg->xg', fxc, rhoT)
+        G[g0:g1] = (exc * rho_tot + (vxc * rhoP).sum(axis=0) + (fT * rhoT).sum(axis=0))
+        u0 = (vxc + contract('xyg,yg->xg', fxc, rhoP)
+              + contract('xyg,yg->xg', contract('xyzg,zg->xyg', kxc, rhoT), rhoT))
+        dG = (contract('xg,dxg->dg', u0, drho0) + contract('xg,dxg->dg', vxc, drhoP)
+              + contract('xg,dxg->dg', fT, drhoT) * 2)
+        wdG[:, g0:g1] = dG * weight
+        rho0 = rhoP = rhoT = drho0 = drhoP = drhoT = rho_tot = None
+        exc = vxc = fxc = kxc = fT = u0 = dG = None
+    assert g1 == ngrids
+    dms = None
+
+    # the weights, and the motion of the points
+    de = _weight_motion(_sorted_mol, grids, G)
+    _add_point_motion_(de, grids.atm_idx, wdG)
+    return de.get()
+
+def _vv10_f_t_source(gs, rho_t, gamma_t):
+    '''For the trial density (rho_t, gamma_t) on the points of gs
+    (hessian.rks.get_nlc_response_ground_state): the response f_rho_t, f_gamma_t
+    of the VV10 potential (as in _vv10_terms), and S_i = sum_j w_j d(rho_i rho_j
+    Phi_ij)/dq_j q_t,j, the change of the pair sums of point i with the density at
+    the other point of each pair alone. One call of the kernel on two copies of
+    the points: the second copy as they are, the first without trial density and
+    with zero derivatives of kappa and omega there, so that the sums over the
+    pairs of a point of the first copy have the derivatives at the other point
+    alone (pyscf.grad.tdrks._vv10_f_t_source).'''
+    import ctypes
+    from gpu4pyscf.hessian.rks import libgdft
+    n = gs.rho_i.size
+    zero = cp.zeros(n)
+    def two(x, first=None):
+        return cp.ascontiguousarray(cp.concatenate((x if first is None else first, x)))
+    coords = cp.ascontiguousarray(cp.concatenate((gs.grids_coords, gs.grids_coords)))
+    args = (coords, two(gs.grids_weights), two(gs.rho_i), two(gs.omega_i), two(gs.kappa_i),
+            two(gs.U_i), two(gs.W_i), two(gs.A_i), two(gs.B_i), two(gs.C_i),
+            two(gs.domega_drho_i, zero), two(gs.domega_dgamma_i, zero),
+            two(gs.dkappa_drho_i, zero), two(gs.d2omega_drho2_i),
+            two(gs.d2omega_dgamma2_i), two(gs.d2omega_drho_dgamma_i),
+            two(gs.d2kappa_drho2_i), two(rho_t, zero), two(gamma_t, zero))
+    f_rho_t = cp.empty(2*n)
+    f_gamma_t = cp.empty(2*n)
+    stream = cp.cuda.get_current_stream()
+    err = libgdft.VXC_vv10nlc_hess_eval_f_t(
+        ctypes.cast(stream.ptr, ctypes.c_void_p),
+        ctypes.cast(f_rho_t.data.ptr, ctypes.c_void_p),
+        ctypes.cast(f_gamma_t.data.ptr, ctypes.c_void_p),
+        *[ctypes.cast(x.data.ptr, ctypes.c_void_p) for x in args],
+        ctypes.c_int(2*n), ctypes.c_int(1))
+    if err != 0:
+        raise RuntimeError('VXC_vv10nlc_hess_eval_f_t failed')
+    return f_rho_t[n:], f_gamma_t[n:], gs.rho_i * f_rho_t[:n]
+
+def _vv10_pair_motion(gs, own, coefs, natm):
+    '''sum_g c_g dX_g/dR_B [natm,3] for the pair sums X = E, U, W of the points of
+    gs (coefs: c for each, on those points; own: the atoms of the points), with the
+    motion of the other point of each pair (the kernel of the Hessians) and of the
+    point itself (minus the sum over the other atoms). The kernel takes the points
+    sorted by atom and gives [nB,3,ngrids] for the atoms B of a chunk.'''
+    import ctypes
+    from gpu4pyscf.hessian.rks import libgdft
+    from gpu4pyscf.lib.cupy_helper import get_avail_mem
+    perm = cp.argsort(own)
+    own = own[perm]
+    assert int(own[0]) >= 0
+    n = own.size
+    offsets = cp.zeros(natm + 1, dtype=np.int32)
+    offsets[1:] = cp.cumsum(cp.bincount(own, minlength=natm))
+    coords = cp.ascontiguousarray(gs.grids_coords[perm])
+    rho_weight = cp.ascontiguousarray((gs.rho_i * gs.grids_weights)[perm])
+    omega = cp.ascontiguousarray(gs.omega_i[perm])
+    kappa = cp.ascontiguousarray(gs.kappa_i[perm])
+    coefs = [c[perm] for c in coefs]
+    stream = cp.cuda.get_current_stream()
+    # E, U, W [nB,3,n] of a chunk of atoms
+    nB = max(1, min(natm, int(get_avail_mem() * .2 / (9 * n * 8))))
+    de = cp.zeros((natm, 3))
+    for b0 in range(0, natm, nB):
+        b1 = min(natm, b0 + nB)
+        # the kernel compares the atom of each point with the index of B in the
+        # chunk: the atoms shifted by b0, modulo natm so that none is negative
+        own_shifted = cp.asarray((own - b0) % natm, dtype=np.int32)
+        euw = [cp.empty((b1 - b0, 3, n)) for i in range(3)]
+        err = libgdft.VXC_vv10nlc_hess_eval_EUW_grid_response_offdiagonal(
+            ctypes.cast(stream.ptr, ctypes.c_void_p),
+            *[ctypes.cast(x.data.ptr, ctypes.c_void_p) for x in euw],
+            ctypes.cast(coords.data.ptr, ctypes.c_void_p),
+            ctypes.cast(rho_weight.data.ptr, ctypes.c_void_p),
+            ctypes.cast(omega.data.ptr, ctypes.c_void_p),
+            ctypes.cast(kappa.data.ptr, ctypes.c_void_p),
+            ctypes.cast(own_shifted.data.ptr, ctypes.c_void_p),
+            ctypes.c_void_p(offsets.data.ptr + b0 * offsets.itemsize),
+            ctypes.c_int(n), ctypes.c_int(b1 - b0))
+        if err != 0:
+            raise RuntimeError('VXC_vv10nlc_hess_eval_EUW_grid_response_offdiagonal failed')
+        for x, c in zip(euw, coefs):
+            de[b0:b1] += contract('bdg,g->bd', x, c)
+            # the point itself: minus the sum over the other atoms
+            _add_point_motion_(de, own, -x.sum(axis=0) * c)
+        euw = None
+    return de
+
+def _vv10_grid_response(td_grad, dmP, kept=None):
+    '''The grid response of the VV10 terms of the gradients (exclude_nlc), [natm,3]
+    on the host: of the ground-state VV10 energy and of int v_nlc[rho0] rho_P,
+    rho_P the relaxed difference density (total) of dmP, on mf.nlcgrids. With the
+    pair sums E_g, U_g, W_g of hessian.rks.get_nlc_response_ground_state, q = (rho,
+    gamma) at each point, the potential f = (f_rho, f_gamma) and q_P = (rho_P,
+    2 nabla rho . nabla rho_P),
+
+        E_nlc = sum_g w_g rho_g (beta + E_g / 2),    L = sum_g w_g f_g . q_P,g
+
+    and the terms of the points, which move with their atoms, and of the weights:
+
+        weights:   sum_g dw_g [rho_g (beta + E_g) + f_g . q_P,g + S_g]
+        densities at the moving points: sum_g w_g [(f_g + f_t,g) . nabla q_g
+                                                   + f_g . nabla q_P,g]
+        distances of the pairs: sum_g w_g [(rho_g / 2 + rho_P,g) dE_g
+                                           + rho_g (dkappa_g dU_g + domega_g dW_g)]
+
+    f_t: the response of f to q_P (the VV10 kernel); S_g: the change of the pair
+    sums with q_P at the other point of each pair (_vv10_f_t_source); dkappa,
+    domega: the changes of kappa and omega with q_P; dE, dU, dW: those of the pair
+    sums with the motion of the points (_vv10_pair_motion). As in pyscf.grad.tdrks.
+    kept: as in _vv10_terms.'''
+    from gpu4pyscf.hessian.rks import get_nlc_response_ground_state
+    mol = td_grad.mol
+    mf = td_grad.base._scf
+    ni = mf._numint
+    natm = mol.natm
+    mo_coeff = cp.asarray(mf.mo_coeff)
+    mo_occ = cp.asarray(mf.mo_occ)
+    gs = get_nlc_response_ground_state(mf, mol, mo_coeff, mo_occ, kept)
+    grids = gs.grids
+    opt = gs.opt
+    _sorted_mol = opt._sorted_mol
+    nao = _sorted_mol.nao
+    if grids.atm_idx is None or grids.quadrature_weights is None:
+        raise RuntimeError('grid_response needs the atoms and quadrature weights of the '
+                           'grid points (grids.build())')
+    if numint.libxc.is_nlc(mf.xc):
+        xc_code = mf.xc
+    else:
+        xc_code = mf.nlc
+    nlc_pars = ni.nlc_coeff(xc_code)[0][0]
+    beta = 0.03125 * (3.0 / nlc_pars[0]**2)**0.75
+
+    dm0 = _dense(mf.make_rdm1(mo_coeff, mo_occ))
+    if dm0.ndim == 3:  # the total density of UKS
+        dm0 = dm0[0] + dm0[1]
+    dm0 = opt.sort_orbitals(dm0, axis=[0, 1])
+    dmP = _dense(dmP)
+    dmP = opt.sort_orbitals((dmP + dmP.T) * .5, axis=[0, 1])
+    mask = gs.rho_nonzero_mask
+    ngrids = gs.rho_i.size
+
+    # rho_P, nabla rho_P and the derivatives of q and q_P with respect to the
+    # points, on the points of the mask
+    rhoP = cp.empty((4, ngrids))
+    drho0 = cp.empty((3, 4, ngrids))
+    drhoP = cp.empty((3, 4, ngrids))
+    g1 = q1 = 0
+    for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, 2):
+        g0, g1 = g1, g1 + weight.size
+        sel = mask[g0:g1]
+        q0, q1 = q1, q1 + int(cp.count_nonzero(sel))
+        if q1 == q0:
+            continue
+        ao = ao[:, :, sel]
+        d0 = _rho_motion(ao, dm0[idx[:, None], idx], 'GGA')[1]
+        rP, dP = _rho_motion(ao, dmP[idx[:, None], idx], 'GGA')
+        drho0[:, :, q0:q1] = d0
+        rhoP[:, q0:q1] = rP
+        drhoP[:, :, q0:q1] = dP
+        ao = d0 = rP = dP = None
+    assert q1 == ngrids
+    dm0 = dmP = None
+    rho = gs.rho_i
+    nabla_rho = gs.nabla_rho_i
+    w = gs.grids_weights
+    gammaP = 2 * (nabla_rho * rhoP[1:4]).sum(axis=0)
+    dgamma0 = 2 * contract('dxg,xg->dg', drho0[:, 1:4], nabla_rho)
+    dgammaP = 2 * (contract('dxg,xg->dg', drho0[:, 1:4], rhoP[1:4])
+                   + contract('dxg,xg->dg', drhoP[:, 1:4], nabla_rho))
+    with logger.Progress(td_grad, 'VV10 pair kernels, grid response', 0):
+        f_rho_t, f_gamma_t, S = _vv10_f_t_source(gs, rhoP[0], gammaP)
+        f_rho = beta + gs.E_i + rho * (gs.dkappa_drho_i * gs.U_i + gs.domega_drho_i * gs.W_i)
+        f_gamma = gs.f_gamma_i
+
+        # the weights
+        Gw = cp.zeros(grids.weights.size)
+        Gw[mask] = rho * (beta + gs.E_i) + f_rho * rhoP[0] + f_gamma * gammaP + S
+        de = _weight_motion(_sorted_mol, grids, Gw)
+        Gw = S = None
+        # the densities at the moving points
+        own = grids.atm_idx[mask]
+        dq = ((f_rho + f_rho_t) * drho0[:, 0] + (f_gamma + f_gamma_t) * dgamma0
+              + f_rho * drhoP[:, 0] + f_gamma * dgammaP)
+        _add_point_motion_(de, own, dq * w)
+        dq = drho0 = drhoP = dgamma0 = dgammaP = None
+        # the distances of the pairs
+        coefs = (w * (rho * .5 + rhoP[0]),
+                 w * rho * gs.dkappa_drho_i * rhoP[0],
+                 w * rho * (gs.domega_drho_i * rhoP[0] + gs.domega_dgamma_i * gammaP))
+        de += _vv10_pair_motion(gs, own, coefs, natm)
+    return de.get()
+
+
 def _lda_eval_mat_(mol, vmat, ao, wv, mask, shls_slice, ao_loc):
     aow = numint._scale_ao(ao[0], wv[0])
     for k in range(4):
@@ -689,10 +1067,26 @@ def _mgga_eval_mat_(mol, vmat, ao, wv, mask, shls_slice, ao_loc):
 
 
 class Gradients(tdrhf.Gradients):
-    
-    _keys = {'ris_zvector_solver'}
+    '''TDDFT (TDA) nuclear gradients of an excited state.
+
+    Attributes:
+        grid_response : bool
+            Whether to include the response of the XC grids, whose points move
+            with the atoms (and the Becke weights with all atom positions). The
+            gradients are those of the energy on grids that move with the atoms,
+            as those of the ground state with grid_response. Without it (the
+            default) they are those of the energy on fixed grids.
+    '''
+
+    _keys = {'ris_zvector_solver', 'grid_response'}
 
     ris_zvector_solver = False
+    grid_response = False
+
+    def dump_flags(self, verbose=None):
+        tdrhf.Gradients.dump_flags(self, verbose)
+        logger.new_logger(self, verbose).info('grid_response = %s', self.grid_response)
+        return self
 
     grad_elec = grad_elec
 

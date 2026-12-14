@@ -22,6 +22,7 @@ from gpu4pyscf import scf as gpu_scf
 from gpu4pyscf.lib.multi_gpu import num_devices
 from gpu4pyscf.grad.tests.test_tduhf_grad import diagonalize, diagonalize_tda
 from gpu4pyscf.grad.tests.test_tdrhf_grad import atom_ecp
+from gpu4pyscf.grad.tests.test_tdrks_grad import _check_grid_response
 
 atom = """
 O       0.0000000000     0.0000000000     0.0000000000
@@ -321,6 +322,21 @@ class KnownValues(unittest.TestCase):
     @pytest.mark.slow
     def test_grad_wb97mv_tddft_spinconserving_numerical(self):
         _check_vv10_grad(mol, tda=False)
+
+    # The grid response (grid_response = True), as in test_tdrks_grad. The first
+    # excited state of H2O+ (the beta 3a1 -> 1b1 excitation into the hole) has
+    # a large one: O z is 1.3e-3 off without it. The references: the CPU's.
+    def test_grid_response_tda(self):
+        dg = _check_grid_response("b3lyp", charge=1)
+        assert abs(dg[0, 2] - -1.3118546244e-03) < 1e-8
+
+    def test_grid_response_tddft_mgga(self):
+        dg = _check_grid_response("tpss", tda=False, charge=1)
+        assert abs(dg[0, 2] - 3.3118013520e-04) < 1e-7
+
+    def test_grid_response_vv10(self):
+        dg = _check_grid_response("wb97m-v", charge=1, nlcgrids=(14, 50))
+        assert abs(dg[0, 2] - -1.8387214174e-03) < 1e-7
 
     def test_vv10_kernel_follows_exclude_nlc(self):
         # The UKS response had the VV10 kernel whatever exclude_nlc said

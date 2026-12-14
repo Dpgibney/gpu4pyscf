@@ -220,6 +220,49 @@ def _check_vv10_grad(mol, tda=True, singlet=True, coords=((0, 2), (1, 1)), h=1e-
     return g
 
 
+def _water_td(xc, coords=None, tda=True, singlet=True, charge=0, nlcgrids=(26, 110),
+              grid_response=False, state=1):
+    """Water (charge 1: its cation, UKS), 6-31G, on small grids, which move with
+    the atoms: the total energy of an excited state, and without coords also its
+    gradient (with grid_response) and the coordinates of the atoms"""
+    pmol = pyscf.M(atom=atom, basis="631g", charge=charge, spin=charge, verbose=0)
+    if coords is not None:
+        pmol = pmol.set_geom_(coords, unit="Bohr", inplace=False)
+    mf = dft.KS(pmol, xc=xc).to_gpu()
+    mf.grids.atom_grid = (50, 194)
+    mf.nlcgrids.atom_grid = nlcgrids
+    mf.small_rho_cutoff = 0  # the same points at each geometry
+    mf.conv_tol = 1e-12
+    mf.kernel()
+    td = mf.TDA() if tda else mf.TDDFT()
+    td.singlet = singlet
+    td.nstates = 3
+    td.conv_tol = 1e-9
+    td.kernel()
+    e = mf.e_tot + td.e[state - 1]
+    if coords is not None:
+        return e
+    tdg = td.nuc_grad_method()
+    tdg.grid_response = grid_response
+    return e, tdg.kernel(state=state), pmol.atom_coords()
+
+
+def _check_grid_response(xc, tda=True, singlet=True, charge=0, h=1e-3, tol=1e-6, **kwargs):
+    """The gradient with the grid response against central differences on grids
+    that move with the atoms (O z, where the response is largest), and the
+    translational invariance it restores. Returns the grid response."""
+    e, g, x0 = _water_td(xc, None, tda, singlet, charge, grid_response=True, **kwargs)
+    e_pm = []
+    for s in (1, -1):
+        x = x0.copy()
+        x[0, 2] += s * h
+        e_pm.append(_water_td(xc, x, tda, singlet, charge, **kwargs))
+    assert abs(g[0, 2] - (e_pm[0] - e_pm[1]) / (2 * h)) < tol
+    assert abs(g.sum(axis=0)).max() < 1e-9
+    g0 = _water_td(xc, None, tda, singlet, charge, grid_response=False, **kwargs)[1]
+    return g - g0
+
+
 class KnownValues(unittest.TestCase):
     @unittest.skipIf(num_devices > 1, '')
     def test_grad_b3lyp_tda_singlet_ecp_cpu(self):
@@ -335,6 +378,29 @@ class KnownValues(unittest.TestCase):
     @pytest.mark.slow
     def test_grad_wb97mv_tddft_singlet_numerical(self):
         _check_vv10_grad(mol, tda=False, singlet=True)
+
+    # The grid response (grid_response = True): the gradients of the energy on
+    # grids that move with the atoms, as pyscf.grad.tdrks. Without it they are
+    # those of fixed grids; here O z is 2.9e-5 (B3LYP) off, the cation's state
+    # in test_tduks_grad 1.3e-3. The references: the CPU's (PySCF with
+    # grid_response, default grids).
+    def test_grid_response_tda_singlet(self):
+        dg = _check_grid_response("b3lyp")
+        assert abs(dg[0, 2] - -2.8758036645e-05) < 1e-8
+
+    def test_grid_response_tda_triplet(self):
+        dg = _check_grid_response("pbe", singlet=False)
+        assert abs(dg[0, 2] - -3.0949033369e-05) < 1e-8
+
+    def test_grid_response_tddft(self):
+        dg = _check_grid_response("b3lyp", tda=False)
+        assert abs(dg[0, 2] - -2.8703849688e-05) < 1e-8
+
+    def test_grid_response_vv10(self):
+        # wB97M-V (meta-GGA and VV10) on a coarse VV10 grid: the VV10 terms of
+        # the grid response are 1e-5 to 1e-4 there
+        dg = _check_grid_response("wb97m-v", nlcgrids=(14, 50))
+        assert abs(dg[0, 2] - -9.7635430826e-05) < 1e-7
 
     def test_grad_vv10_kernel_not_implemented(self):
         mf = dft.RKS(mol, xc="wb97m-v").to_gpu()
