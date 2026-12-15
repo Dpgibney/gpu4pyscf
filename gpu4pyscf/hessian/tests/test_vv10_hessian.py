@@ -889,6 +889,12 @@ class KnownValues(unittest.TestCase):
         with lib.temporary_env(rks_hess, _response_batch_words = lambda: 1):
             one = nr_rks_fnlc_mo(mf, mol, mo_coeff, mo_occ, tagged)
         assert float(abs(one - test).max()) < 1e-12
+        # one trial density (the Z-vector of the TDDFT gradients): the kernel of one density, each
+        # pair once, against the kernel of several
+        for i in (0, 3):
+            single = nr_rks_fnlc_mo(mf, mol, mo_coeff, mo_occ, dm1[i:i+1])
+            assert single.shape == ref[i:i+1].shape
+            assert float(abs(single[0] - ref[i]).max()) < 1e-12
 
         # unrestricted: the densities of the two spins, as hessian.uhf.gen_vind makes them
         from gpu4pyscf.hessian.uks import nr_uks_fnlc_mo
