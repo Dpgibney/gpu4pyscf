@@ -586,19 +586,21 @@ def _vv10_f_t(gs, rho_t, gamma_t):
         raise RuntimeError('VXC_vv10nlc_hess_eval_f_t failed')
     return f_rho_t, f_gamma_t
 
-def _vv10_f_t_one(gs, rho_t, gamma_t):
+def _vv10_f_t_one(gs, rho_t, gamma_t, with_s=True):
     '''f_rho_t, f_gamma_t [ngrids] of one trial density rho_t, gamma_t [ngrids] on
     the points of gs, as _vv10_f_t but each pair once (VXC_vv10nlc_hess_eval_f_t_one),
-    and S = rho X0 [ngrids]: the change of rho E (E the pair sums) with the trial
-    density at the other point of each pair alone, a part of f_rho_t, which the
-    grid response takes (_vv10_grid_response). As pyscf's _VV10HessData.f_t_one.
-    A compiled library without that kernel: _vv10_f_t and
-    _vv10_f_t_source_two_copies.'''
+    and (with_s) S = rho X0 [ngrids]: the change of rho E (E the pair sums) with the
+    trial density at the other point of each pair alone, a part of f_rho_t, which
+    the grid response takes (_vv10_grid_response). As pyscf's _VV10HessData.f_t_one.
+    hessian.rks.nr_rks_fnlc_mo takes it (with_s=False) for one trial density. A
+    compiled library without that kernel: _vv10_f_t and _vv10_f_t_source_two_copies.'''
     import ctypes
     from gpu4pyscf.hessian.rks import libgdft
     if not hasattr(libgdft, 'VXC_vv10nlc_hess_eval_f_t_one'):
         # a compiled library without the kernel
         f_rho_t, f_gamma_t = [x[0] for x in _vv10_f_t(gs, rho_t, gamma_t)]
+        if not with_s:
+            return f_rho_t, f_gamma_t
         return f_rho_t, f_gamma_t, _vv10_f_t_source_two_copies(gs, rho_t, gamma_t)
     ngrids = gs.rho_i.size
     rho_t = cp.ascontiguousarray(rho_t.reshape(ngrids))
@@ -608,7 +610,7 @@ def _vv10_f_t_one(gs, rho_t, gamma_t):
     b = cp.ascontiguousarray(w_rho * (gs.domega_drho_i * rho_t + gs.domega_dgamma_i * gamma_t))
     c = cp.ascontiguousarray(w_rho * gs.dkappa_drho_i * rho_t)
     w_rho = None
-    out = [cp.empty(ngrids) for i in range(3)]
+    out = [cp.empty(ngrids) for i in range(3 if with_s else 2)]
     X = cp.empty((3, ngrids))
     stream = cp.cuda.get_current_stream()
     args = (X, gs.grids_coords, gs.omega_i, gs.kappa_i, a, b, c, gs.rho_i,
@@ -617,9 +619,12 @@ def _vv10_f_t_one(gs, rho_t, gamma_t):
             gs.d2omega_drho2_i, gs.d2omega_dgamma2_i, gs.d2omega_drho_dgamma_i,
             gs.d2kappa_drho2_i, rho_t, gamma_t)
     args = [cp.ascontiguousarray(x) for x in args]
+    ptrs = [ctypes.cast(x.data.ptr, ctypes.c_void_p) for x in out]
+    if not with_s:
+        ptrs.append(ctypes.c_void_p(None))  # S = NULL: the kernel leaves it out
     err = libgdft.VXC_vv10nlc_hess_eval_f_t_one(
         ctypes.cast(stream.ptr, ctypes.c_void_p),
-        *[ctypes.cast(x.data.ptr, ctypes.c_void_p) for x in out + args],
+        *ptrs, *[ctypes.cast(x.data.ptr, ctypes.c_void_p) for x in args],
         ctypes.c_int(ngrids))
     if err != 0:
         raise RuntimeError('VXC_vv10nlc_hess_eval_f_t_one failed')

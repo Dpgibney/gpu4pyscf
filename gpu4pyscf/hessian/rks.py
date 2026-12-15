@@ -4592,35 +4592,43 @@ def nr_rks_fnlc_mo(mf, mol, mo_coeff, mo_occ, dm1s, return_in_mo = True, ground_
 
         rho_t_i   = cupy.ascontiguousarray(rho_t_i)
         gamma_t_i = cupy.ascontiguousarray(gamma_t_i)
-        f_rho_t_i   = cupy.empty([n_dm1_batch, ngrids], order = "C")
-        f_gamma_t_i = cupy.empty([n_dm1_batch, ngrids], order = "C")
+        if n_dm1_batch == 1 and hasattr(libgdft, 'VXC_vv10nlc_hess_eval_f_t_one'):
+            # One trial density (the Z-vector of the TDDFT gradients takes one in each cycle): the kernel of one
+            # density, each pair once, about three times faster than a pass of the kernel below, which serves up
+            # to 36 densities in it (pyscf's VXC_vv10nlc_hessian_eval_f_t sends one density to its kernel of one)
+            from gpu4pyscf.grad.tdrks import _vv10_f_t_one
+            f_rho_t_i, f_gamma_t_i = [x[None] for x in _vv10_f_t_one(ground_state, rho_t_i[0], gamma_t_i[0],
+                                                                        with_s = False)]
+        else:
+            f_rho_t_i   = cupy.empty([n_dm1_batch, ngrids], order = "C")
+            f_gamma_t_i = cupy.empty([n_dm1_batch, ngrids], order = "C")
 
-        libgdft.VXC_vv10nlc_hess_eval_f_t(
-            ctypes.cast(stream.ptr, ctypes.c_void_p),
-            ctypes.cast(f_rho_t_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(f_gamma_t_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(grids_coords.data.ptr, ctypes.c_void_p),
-            ctypes.cast(grids_weights.data.ptr, ctypes.c_void_p),
-            ctypes.cast(rho_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(omega_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(kappa_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(W_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(A_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(B_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(C_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(domega_drho_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(domega_dgamma_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(dkappa_drho_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(d2omega_drho2_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(d2omega_dgamma2_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(d2omega_drho_dgamma_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(d2kappa_drho2_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(rho_t_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(gamma_t_i.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(ngrids),
-            ctypes.c_int(n_dm1_batch),
-        )
+            libgdft.VXC_vv10nlc_hess_eval_f_t(
+                ctypes.cast(stream.ptr, ctypes.c_void_p),
+                ctypes.cast(f_rho_t_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(f_gamma_t_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(grids_coords.data.ptr, ctypes.c_void_p),
+                ctypes.cast(grids_weights.data.ptr, ctypes.c_void_p),
+                ctypes.cast(rho_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(omega_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(kappa_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(W_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(A_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(B_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(C_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(domega_drho_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(domega_dgamma_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(dkappa_drho_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(d2omega_drho2_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(d2omega_dgamma2_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(d2omega_drho_dgamma_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(d2kappa_drho2_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(rho_t_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(gamma_t_i.data.ptr, ctypes.c_void_p),
+                ctypes.c_int(ngrids),
+                ctypes.c_int(n_dm1_batch),
+            )
         del rho_t_i, gamma_t_i
 
         fxc_rho = f_rho_t_i * grids_weights
