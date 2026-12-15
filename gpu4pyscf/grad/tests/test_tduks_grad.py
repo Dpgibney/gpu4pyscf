@@ -338,6 +338,22 @@ class KnownValues(unittest.TestCase):
         dg = _check_grid_response("wb97m-v", charge=1, nlcgrids=(14, 50))
         assert abs(dg[0, 2] - -1.8387214174e-03) < 1e-7
 
+    def test_cphf_nlcgrids_level(self):
+        # As in test_tdrks_grad: the VV10 part of the Z-vector's response on
+        # coarser grids, for the cation
+        pmol = pyscf.M(atom=atom, basis="631g", charge=1, spin=1, verbose=0)
+        mf = dft.UKS(pmol, xc="wb97m-v").to_gpu()
+        mf.grids.atom_grid = (50, 194)
+        mf.nlcgrids.atom_grid = (50, 194)
+        mf.kernel()
+        td = mf.TDA().run(nstates=2, conv_tol=1e-8)
+        tdg = td.nuc_grad_method()
+        ref = tdg.kernel(state=1)
+        tdg.cphf_nlcgrids_level = 1
+        test = tdg.kernel(state=1)
+        d = float(abs(test - ref).max())
+        assert 1e-12 < d < 1e-6
+
     def test_vv10_kernel_follows_exclude_nlc(self):
         # The UKS response had the VV10 kernel whatever exclude_nlc said
         mf = dft.UKS(mol, xc="wb97m-v").to_gpu()
