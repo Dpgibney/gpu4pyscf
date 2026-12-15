@@ -181,17 +181,21 @@ static void vv10_scale_UWE_lean_kernel(double* __restrict__ U, double* __restric
         E[i] *= -1.5;
     }
 }
-// The source part of the VV10 response of one trial density (the f_rho_t of the f_t kernels with the derivatives
-// at the other point of each pair alone; pyscf's VXC_vv10nlc_hessian_eval_f_t_source): for each point i the sum
-// S_i = sum_j inv (a_j - (r_ij^2 b_j + c_j) inv g_ij (g_ji + g_sum)), inv = 1 / (g_ij g_ji g_sum), which the host
-// function scales by -1.5. Each pair once, in part 33's tiles, rotation and reciprocal, the tile's eight values
-// packed as four double2 (x,y | z,omega | kappa,a | b,c); off-diagonal tiles (diag false) run with no tests.
+// The VV10 response of one trial density, each pair once (pyscf's VXC_vv10nlc_hessian_eval_f_t_one): for each
+// point i the sums, without the factor -1.5 of Phi (inv = 1 / (g_ij g_ji g_sum), dg_j = r_ij^2 b_j + c_j),
+//     X0_i = sum_j inv (a_j - dg_j inv (g_ij g_sum + g_ij g_ji)),
+//     X1_i = sum_j Y_ij,   X2_i = sum_j r_ij^2 Y_ij,
+//     Y_ij = 2 dg_j inv^3 g_ij g_ji (g_sum^2 + g_ij g_ji) - a_j inv^2 (g_ji g_sum + g_ij g_ji),
+// from which vv10_f_t_one_finish_kernel makes f_rho_t, f_gamma_t (and S = rho X0, for the grid response of the
+// TDDFT gradients). In part 33's tiles, rotation and reciprocal, the tile's eight values packed as four double2
+// (x,y | z,omega | kappa,a | b,c); off-diagonal tiles (diag false) run with no tests.
 template <bool diag>
 __device__ __forceinline__
-static void vv10_f_t_source_chunk(double &S_i, double &S_j, const double3 r_i, const double omega_i,
-                                  const double kappa_i, const double a_i, const double b_i, const double c_i,
-                                  const double2 *s_xy, const double2 *s_zo, const double2 *s_ka, const double2 *s_bc,
-                                  const int c, const int lane, const int t, const int next)
+static void vv10_f_t_one_chunk(double &X0_i, double &X1_i, double &X2_i, double &X0_j, double &X1_j, double &X2_j,
+                               const double3 r_i, const double omega_i, const double kappa_i,
+                               const double a_i, const double b_i, const double c_i,
+                               const double2 *s_xy, const double2 *s_zo, const double2 *s_ka, const double2 *s_bc,
+                               const int c, const int lane, const int t, const int next)
 {
     #pragma unroll 2
     for (int s = 0; s < 32; s++) {
@@ -207,25 +211,38 @@ static void vv10_f_t_source_chunk(double &S_i, double &S_j, const double3 r_i, c
         const double p = g_ij * g_ji;
         const double inv = rcp_newton(p * g_sum);
         const double inv2 = inv * inv;
+        const double f1 = fma(g_ij, g_sum, p);  // (1/g_ji + 1/g_sum) / inv
+        const double f2 = fma(g_ji, g_sum, p);  // (1/g_ij + 1/g_sum) / inv
+        const double e = 2 * inv2 * inv * p * fma(g_sum, g_sum, p);
         if (!diag || jj >= t) {
-            S_i = fma(ka.y, inv, S_i);
-            S_i = fma(-fma(r_ij2, bc.x, bc.y) * inv2, fma(g_ij, g_sum, p), S_i);
+            const double dg = fma(r_ij2, bc.x, bc.y);
+            const double y = fma(dg, e, -ka.y * inv2 * f2);
+            X0_i = fma(ka.y, inv, X0_i);
+            X0_i = fma(-dg * inv2, f1, X0_i);
+            X1_i += y;
+            X2_i = fma(y, r_ij2, X2_i);
         }
         if (!diag || jj > t) {
-            S_j = fma(a_i, inv, S_j);
-            S_j = fma(-fma(r_ij2, b_i, c_i) * inv2, fma(g_ji, g_sum, p), S_j);
+            const double dg = fma(r_ij2, b_i, c_i);
+            const double y = fma(dg, e, -a_i * inv2 * f1);
+            X0_j = fma(a_i, inv, X0_j);
+            X0_j = fma(-dg * inv2, f2, X0_j);
+            X1_j += y;
+            X2_j = fma(y, r_ij2, X2_j);
         }
-        S_j = __shfl_sync(0xffffffff, S_j, next);
+        X0_j = __shfl_sync(0xffffffff, X0_j, next);
+        X1_j = __shfl_sync(0xffffffff, X1_j, next);
+        X2_j = __shfl_sync(0xffffffff, X2_j, next);
     }
 }
 
-// S (zeroed before) of vv10_f_t_source_chunk over the pairs of tile I with the tiles J0 <= J < J1 (J0 >= I), as
-// vv10_fock_eval_UWE_lean_kernel
+// X [3,ngrids] (zeroed before) of vv10_f_t_one_chunk over the pairs of tile I with the tiles J0 <= J < J1
+// (J0 >= I), as vv10_fock_eval_UWE_lean_kernel
 __global__
-static void vv10_f_t_source_lean_kernel(double* __restrict__ S, const double* __restrict__ grid_coord,
-                                        const double* __restrict__ omega, const double* __restrict__ kappa,
-                                        const double* __restrict__ a, const double* __restrict__ b,
-                                        const double* __restrict__ c_coef, const int ngrids, const int jtiles)
+static void vv10_f_t_one_lean_kernel(double* __restrict__ X, const double* __restrict__ grid_coord,
+                                     const double* __restrict__ omega, const double* __restrict__ kappa,
+                                     const double* __restrict__ a, const double* __restrict__ b,
+                                     const double* __restrict__ c_coef, const int ngrids, const int jtiles)
 {
     const int ntiles = (ngrids + VV10_TILE - 1) / VV10_TILE;
     const int I = blockIdx.x;
@@ -250,10 +267,10 @@ static void vv10_f_t_source_lean_kernel(double* __restrict__ S, const double* __
         r_i.y = grid_coord[i * 3 + 1];
         r_i.z = grid_coord[i * 3 + 2];
     }
-    double S_i = 0;
+    double X0_i = 0, X1_i = 0, X2_i = 0;
 
     __shared__ double2 s_xy[VV10_TILE], s_zo[VV10_TILE], s_ka[VV10_TILE], s_bc[VV10_TILE];
-    __shared__ double s_acc[VV10_WARPS][VV10_TILE];
+    __shared__ double s_acc[VV10_WARPS][3][VV10_TILE];
     const int next = (lane + 1) & 31;
 
     for (int J = J0; J < J1; J++) {
@@ -271,38 +288,254 @@ static void vv10_f_t_source_lean_kernel(double* __restrict__ S, const double* __
         }
         __syncthreads();
         for (int c = 0; c < VV10_WARPS; c++) {
-            double S_j = 0;
+            double X0_j = 0, X1_j = 0, X2_j = 0;
             if (J != I) {
-                vv10_f_t_source_chunk<false>(S_i, S_j, r_i, omega_i, kappa_i, a_i, b_i, c_i,
-                                             s_xy, s_zo, s_ka, s_bc, c, lane, t, next);
+                vv10_f_t_one_chunk<false>(X0_i, X1_i, X2_i, X0_j, X1_j, X2_j, r_i, omega_i, kappa_i, a_i, b_i, c_i,
+                                          s_xy, s_zo, s_ka, s_bc, c, lane, t, next);
             } else if (c >= warp) {
                 // in a diagonal tile the chunks below this warp's are the other warps' (j > i there)
-                vv10_f_t_source_chunk<true>(S_i, S_j, r_i, omega_i, kappa_i, a_i, b_i, c_i,
-                                            s_xy, s_zo, s_ka, s_bc, c, lane, t, next);
+                vv10_f_t_one_chunk<true>(X0_i, X1_i, X2_i, X0_j, X1_j, X2_j, r_i, omega_i, kappa_i, a_i, b_i, c_i,
+                                         s_xy, s_zo, s_ka, s_bc, c, lane, t, next);
             }
-            s_acc[warp][c * 32 + lane] = S_j;
+            s_acc[warp][0][c * 32 + lane] = X0_j;
+            s_acc[warp][1][c * 32 + lane] = X1_j;
+            s_acc[warp][2][c * 32 + lane] = X2_j;
         }
         __syncthreads();
         if (jt < ngrids) {
-            double sj = 0;
+            double x0 = 0, x1 = 0, x2 = 0;
             for (int k = 0; k < VV10_WARPS; k++) {
-                sj += s_acc[k][t];
+                x0 += s_acc[k][0][t];
+                x1 += s_acc[k][1][t];
+                x2 += s_acc[k][2][t];
             }
-            atomicAdd(S + jt, sj);
+            atomicAdd(X + jt, x0);
+            atomicAdd(X + ngrids + jt, x1);
+            atomicAdd(X + 2 * ngrids + jt, x2);
         }
         __syncthreads();
     }
     if (i < ngrids) {
-        atomicAdd(S + i, S_i);
+        atomicAdd(X + i, X0_i);
+        atomicAdd(X + ngrids + i, X1_i);
+        atomicAdd(X + 2 * ngrids + i, X2_i);
     }
 }
 
+// f_rho_t = X0 + rho (domega_drho X2 + dkappa_drho X1) + the local terms, f_gamma_t = rho domega_dgamma X2 + the
+// local terms (as vv10_hess_eval_f_t_diagonal_kernel), S = rho X0 (if S is not NULL), X with the factor -1.5
 __global__
-static void vv10_scale_kernel(double* __restrict__ x, const double factor, const int n)
+static void vv10_f_t_one_finish_kernel(double* __restrict__ f_rho_t, double* __restrict__ f_gamma_t,
+                                       double* __restrict__ S, const double* __restrict__ X,
+                                       const double* __restrict__ rho,
+                                       const double* __restrict__ U, const double* __restrict__ W,
+                                       const double* __restrict__ A, const double* __restrict__ B,
+                                       const double* __restrict__ C,
+                                       const double* __restrict__ domega_drho, const double* __restrict__ domega_dgamma,
+                                       const double* __restrict__ dkappa_drho,
+                                       const double* __restrict__ d2omega_drho2, const double* __restrict__ d2omega_dgamma2,
+                                       const double* __restrict__ d2omega_drho_dgamma, const double* __restrict__ d2kappa_drho2,
+                                       const double* __restrict__ rho_t, const double* __restrict__ gamma_t,
+                                       const int ngrids)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        x[i] *= factor;
+    if (i >= ngrids)
+        return;
+    const double X0 = -1.5 * X[i];
+    const double X1 = -1.5 * X[ngrids + i];
+    const double X2 = -1.5 * X[2 * ngrids + i];
+    const double rho_i = rho[i];
+    const double domega_drho_i = domega_drho[i];
+    const double domega_dgamma_i = domega_dgamma[i];
+    const double dkappa_drho_i = dkappa_drho[i];
+    const double U_i = U[i];
+    const double W_i = W[i];
+    const double A_i = A[i];
+    const double B_i = B[i];
+    const double C_i = C[i];
+
+    const double f_rho_rho_ii = 2 * domega_drho_i * W_i + 2 * dkappa_drho_i * U_i
+                                + rho_i * (d2omega_drho2[i] * W_i + d2kappa_drho2[i] * U_i + dkappa_drho_i * dkappa_drho_i * A_i
+                                           + domega_drho_i * domega_drho_i * C_i + 2 * domega_drho_i * dkappa_drho_i * B_i);
+    const double f_gamma_rho_ii = domega_dgamma_i * W_i + rho_i * (d2omega_drho_dgamma[i] * W_i
+                                                                   + domega_dgamma_i * (dkappa_drho_i * B_i + domega_drho_i * C_i));
+    const double f_gamma_gamma_ii = rho_i * (d2omega_dgamma2[i] * W_i + domega_dgamma_i * domega_dgamma_i * C_i);
+    const double rho_t_i = rho_t[i];
+    const double gamma_t_i = gamma_t[i];
+    f_rho_t[i] = X0 + rho_i * (domega_drho_i * X2 + dkappa_drho_i * X1)
+                 + f_rho_rho_ii * rho_t_i + f_gamma_rho_ii * gamma_t_i;
+    f_gamma_t[i] = rho_i * domega_dgamma_i * X2 + f_gamma_rho_ii * rho_t_i + f_gamma_gamma_ii * gamma_t_i;
+    if (S != NULL) {
+        S[i] = rho_i * X0;
+    }
+}
+
+// The motion of the points in the pair sums of the grid response of the TDDFT gradients' VV10 terms, contracted
+// with their coefficients there (pyscf's VXC_vv10nlc_hessian_eval_pair_motion): for each point p
+//     V_p = sum_{q: atom(q) != atom(p)} K_pq (r_p - r_q),
+//     K_pq = -3 inv^2 rw_p rw_q (inv ((dk_p + r^2 dw_p) h_p + (dk_q + r^2 dw_q) h_q) - (al_p + al_q) o
+//                                - (dw_p f_p + dw_q f_q)),
+// o = omega_p g_qp g_sum + omega_q g_pq g_sum + (omega_p + omega_q) g_pq g_qp, f_p = g_pq g_qp + g_qp g_sum,
+// h_p = o f_p + omega_p (g_qp g_sum)^2 + (omega_p + omega_q) (g_pq g_qp)^2; the sums here without -3 rw_p (the host
+// function scales them). The tile's ten values packed as five double2 (x,y | z,omega | kappa,rw | al,dk | dw,atom),
+// the atoms as doubles: min(|atom_p - atom_q|, 1) is 0 for one atom and 1 for two.
+template <bool diag>
+__device__ __forceinline__
+static void vv10_pair_motion_chunk(double3 &V_i, double3 &V_j, const double3 r_i, const double omega_i,
+                                   const double kappa_i, const double rw_i, const double al_i, const double dk_i,
+                                   const double dw_i, const double at_i,
+                                   const double2 *s_xy, const double2 *s_zo, const double2 *s_kr,
+                                   const double2 *s_ad, const double2 *s_wa,
+                                   const int c, const int lane, const int t, const int next)
+{
+    #pragma unroll 2
+    for (int s = 0; s < 32; s++) {
+        const int jj = c * 32 + ((lane + s) & 31);
+        const double2 xy = s_xy[jj], zo = s_zo[jj], kr = s_kr[jj], ad = s_ad[jj], wa = s_wa[jj];
+        const double dx = r_i.x - xy.x;
+        const double dy = r_i.y - xy.y;
+        const double dz = r_i.z - zo.x;
+        const double r_ij2 = dx * dx + dy * dy + dz * dz;
+        const double g_ij = fma(omega_i, r_ij2, kappa_i);
+        const double g_ji = fma(zo.y, r_ij2, kr.x);
+        const double g_sum = g_ij + g_ji;
+        const double p = g_ij * g_ji;
+        const double inv = rcp_newton(p * g_sum);
+        const double ugi = g_ij * g_sum;
+        const double ugj = g_ji * g_sum;
+        const double f_i = p + ugj;
+        const double f_j = p + ugi;
+        const double oi = omega_i * ugj;
+        const double oj = zo.y * ugi;
+        const double os = (omega_i + zo.y) * p;
+        const double o = oi + oj + os;
+        const double tt = os * p;
+        const double h_i = fma(o, f_i, fma(oi, ugj, tt));
+        const double h_j = fma(o, f_j, fma(oj, ugi, tt));
+        const double br = fma(inv, fma(fma(r_ij2, dw_i, dk_i), h_i, fma(r_ij2, wa.x, ad.y) * h_j),
+                              -fma(al_i + ad.x, o, fma(dw_i, f_i, wa.x * f_j)));
+        const double kb = inv * inv * br * fmin(fabs(at_i - wa.y), 1.);
+        if (!diag || jj >= t) {
+            // V_i += K (r_i - r_j)
+            const double k = kr.y * kb;
+            V_i.x = fma(k, dx, V_i.x);
+            V_i.y = fma(k, dy, V_i.y);
+            V_i.z = fma(k, dz, V_i.z);
+        }
+        if (!diag || jj > t) {
+            // V_j += K (r_j - r_i)
+            const double k = rw_i * kb;
+            V_j.x = fma(-k, dx, V_j.x);
+            V_j.y = fma(-k, dy, V_j.y);
+            V_j.z = fma(-k, dz, V_j.z);
+        }
+        V_j.x = __shfl_sync(0xffffffff, V_j.x, next);
+        V_j.y = __shfl_sync(0xffffffff, V_j.y, next);
+        V_j.z = __shfl_sync(0xffffffff, V_j.z, next);
+    }
+}
+
+// V [3,ngrids] (zeroed before) of vv10_pair_motion_chunk over the pairs of tile I with the tiles J0 <= J < J1
+// (J0 >= I), as vv10_fock_eval_UWE_lean_kernel; points with rw = 0 add nothing
+__global__
+static void vv10_pair_motion_lean_kernel(double* __restrict__ V, const double* __restrict__ grid_coord,
+                                         const double* __restrict__ omega, const double* __restrict__ kappa,
+                                         const double* __restrict__ rw, const double* __restrict__ al,
+                                         const double* __restrict__ dk, const double* __restrict__ dw,
+                                         const double* __restrict__ atom, const int ngrids, const int jtiles)
+{
+    const int ntiles = (ngrids + VV10_TILE - 1) / VV10_TILE;
+    const int I = blockIdx.x;
+    const int J0 = I + blockIdx.y * jtiles;
+    if (J0 >= ntiles) {
+        return;
+    }
+    const int J1 = min(J0 + jtiles, ntiles);
+    const int t = threadIdx.x;
+    const int lane = t % 32;
+    const int warp = t / 32;
+    const int i = I * VV10_TILE + t;
+    double omega_i = 1., kappa_i = 1., rw_i = 0., al_i = 0., dk_i = 0., dw_i = 0., at_i = -1.;
+    double3 r_i = {0., 0., 0.};
+    if (i < ngrids) {
+        omega_i = omega[i];
+        kappa_i = kappa[i];
+        rw_i = rw[i];
+        al_i = al[i];
+        dk_i = dk[i];
+        dw_i = dw[i];
+        at_i = atom[i];
+        r_i.x = grid_coord[i * 3 + 0];
+        r_i.y = grid_coord[i * 3 + 1];
+        r_i.z = grid_coord[i * 3 + 2];
+    }
+    double3 V_i = {0., 0., 0.};
+
+    __shared__ double2 s_xy[VV10_TILE], s_zo[VV10_TILE], s_kr[VV10_TILE], s_ad[VV10_TILE], s_wa[VV10_TILE];
+    __shared__ double s_acc[VV10_WARPS][3][VV10_TILE];
+    const int next = (lane + 1) & 31;
+
+    for (int J = J0; J < J1; J++) {
+        const int jt = J * VV10_TILE + t;
+        if (jt < ngrids) {
+            s_xy[t] = make_double2(grid_coord[jt * 3 + 0], grid_coord[jt * 3 + 1]);
+            s_zo[t] = make_double2(grid_coord[jt * 3 + 2], omega[jt]);
+            s_kr[t] = make_double2(kappa[jt], rw[jt]);
+            s_ad[t] = make_double2(al[jt], dk[jt]);
+            s_wa[t] = make_double2(dw[jt], atom[jt]);
+        } else {
+            s_xy[t] = make_double2(0., 0.);
+            s_zo[t] = make_double2(0., 1.);
+            s_kr[t] = make_double2(1., 0.);
+            s_ad[t] = make_double2(0., 0.);
+            s_wa[t] = make_double2(0., -1.);
+        }
+        __syncthreads();
+        for (int c = 0; c < VV10_WARPS; c++) {
+            double3 V_j = {0., 0., 0.};
+            if (J != I) {
+                vv10_pair_motion_chunk<false>(V_i, V_j, r_i, omega_i, kappa_i, rw_i, al_i, dk_i, dw_i, at_i,
+                                              s_xy, s_zo, s_kr, s_ad, s_wa, c, lane, t, next);
+            } else if (c >= warp) {
+                // in a diagonal tile the chunks below this warp's are the other warps' (j > i there)
+                vv10_pair_motion_chunk<true>(V_i, V_j, r_i, omega_i, kappa_i, rw_i, al_i, dk_i, dw_i, at_i,
+                                             s_xy, s_zo, s_kr, s_ad, s_wa, c, lane, t, next);
+            }
+            s_acc[warp][0][c * 32 + lane] = V_j.x;
+            s_acc[warp][1][c * 32 + lane] = V_j.y;
+            s_acc[warp][2][c * 32 + lane] = V_j.z;
+        }
+        __syncthreads();
+        if (jt < ngrids) {
+            double vx = 0, vy = 0, vz = 0;
+            for (int k = 0; k < VV10_WARPS; k++) {
+                vx += s_acc[k][0][t];
+                vy += s_acc[k][1][t];
+                vz += s_acc[k][2][t];
+            }
+            atomicAdd(V + jt, vx);
+            atomicAdd(V + ngrids + jt, vy);
+            atomicAdd(V + 2 * ngrids + jt, vz);
+        }
+        __syncthreads();
+    }
+    if (i < ngrids) {
+        atomicAdd(V + i, V_i.x);
+        atomicAdd(V + ngrids + i, V_i.y);
+        atomicAdd(V + 2 * ngrids + i, V_i.z);
+    }
+}
+
+// V[x,p] *= -3 rw_p
+__global__
+static void vv10_pair_motion_scale_kernel(double* __restrict__ V, const double* __restrict__ rw, const int ngrids)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < ngrids) {
+        const double f = -3 * rw[i];
+        V[i] *= f;
+        V[ngrids + i] *= f;
+        V[2 * ngrids + i] *= f;
     }
 }
 
@@ -1413,28 +1646,64 @@ int VXC_vv10nlc_hess_eval_f_t_by_atom(const cudaStream_t stream,
     return 0;
 }
 
-// The source part of the VV10 response of one trial density, S [ngrids] (zeroed here), as pyscf's
-// VXC_vv10nlc_hessian_eval_f_t_source: S_i = sum_j Phi_ij (a_j - (r_ij^2 b_j + c_j) (1/g_ji + 1/(g_ij + g_ji))),
-// Phi_ij = -1.5 / (g_ij g_ji (g_ij + g_ji)), for the grid response of the TDDFT gradients
-// (grad.tdrks._vv10_f_t_source); each pair once (parts 26 and 33)
+// The VV10 response of one trial density, each pair once (parts 26 and 33), as pyscf's
+// VXC_vv10nlc_hessian_eval_f_t_one: f_rho_t, f_gamma_t [ngrids] as VXC_vv10nlc_hess_eval_f_t gives them for one trial,
+// and S [ngrids] = rho X0 (or NULL), the change of rho E with the trial density at the other point of each pair
+// alone, which the grid response of the TDDFT gradients takes. a = w rho_t, b = w rho (domega_drho rho_t +
+// domega_dgamma gamma_t), c = w rho dkappa_drho rho_t; X [3,ngrids] is work space.
 __host__
-int VXC_vv10nlc_hess_eval_f_t_source(const cudaStream_t stream, double* S,
-                                     const double* grid_coord, const double* omega, const double* kappa,
-                                     const double* a, const double* b, const double* c,
-                                     const int ngrids)
+int VXC_vv10nlc_hess_eval_f_t_one(const cudaStream_t stream,
+                                  double* f_rho_t, double* f_gamma_t, double* S, double* X,
+                                  const double* grid_coord, const double* omega, const double* kappa,
+                                  const double* a, const double* b, const double* c,
+                                  const double* rho,
+                                  const double* U, const double* W, const double* A, const double* B, const double* C,
+                                  const double* domega_drho, const double* domega_dgamma, const double* dkappa_drho,
+                                  const double* d2omega_drho2, const double* d2omega_dgamma2, const double* d2omega_drho_dgamma, const double* d2kappa_drho2,
+                                  const double* rho_t, const double* gamma_t,
+                                  const int ngrids)
 {
     if (ngrids <= 0) {
         return 0;
     }
-    cudaMemsetAsync(S, 0, ngrids * sizeof(double), stream);
+    cudaMemsetAsync(X, 0, 3 * ngrids * sizeof(double), stream);
     const int ntiles = (ngrids + VV10_TILE - 1) / VV10_TILE;
     const dim3 blocks(ntiles, (ntiles + VV10_JTILES - 1) / VV10_JTILES);
-    vv10_f_t_source_lean_kernel<<<blocks, VV10_TILE, 0, stream>>>(S, grid_coord, omega, kappa, a, b, c,
-                                                                  ngrids, VV10_JTILES);
-    vv10_scale_kernel<<<(ngrids + 255) / 256, 256, 0, stream>>>(S, -1.5, ngrids);
+    vv10_f_t_one_lean_kernel<<<blocks, VV10_TILE, 0, stream>>>(X, grid_coord, omega, kappa, a, b, c,
+                                                               ngrids, VV10_JTILES);
+    vv10_f_t_one_finish_kernel<<<(ngrids + 255) / 256, 256, 0, stream>>>(
+        f_rho_t, f_gamma_t, S, X, rho, U, W, A, B, C, domega_drho, domega_dgamma, dkappa_drho,
+        d2omega_drho2, d2omega_dgamma2, d2omega_drho_dgamma, d2kappa_drho2, rho_t, gamma_t, ngrids);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error of vv10 hess eval_f_t_source: %s\n", cudaGetErrorString(err));
+        fprintf(stderr, "CUDA Error of vv10 hess eval_f_t_one: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
+// The motion of the points in the pair sums of the grid response of the TDDFT gradients' VV10 terms, contracted
+// with their coefficients (pyscf's VXC_vv10nlc_hessian_eval_pair_motion), each pair once: V [3,ngrids] (zeroed
+// here), whose sums over the points of each atom are the gradient's terms; rw = w rho, al, dk, dw the
+// coefficients of dE, dU, dW over rw, atom the atoms of the points as doubles (rw = 0 for a point without one)
+__host__
+int VXC_vv10nlc_hess_eval_pair_motion(const cudaStream_t stream, double* V,
+                                      const double* grid_coord, const double* omega, const double* kappa,
+                                      const double* rw, const double* al, const double* dk, const double* dw,
+                                      const double* atom, const int ngrids)
+{
+    if (ngrids <= 0) {
+        return 0;
+    }
+    cudaMemsetAsync(V, 0, 3 * ngrids * sizeof(double), stream);
+    const int ntiles = (ngrids + VV10_TILE - 1) / VV10_TILE;
+    const dim3 blocks(ntiles, (ntiles + VV10_JTILES - 1) / VV10_JTILES);
+    vv10_pair_motion_lean_kernel<<<blocks, VV10_TILE, 0, stream>>>(V, grid_coord, omega, kappa, rw, al, dk, dw,
+                                                                   atom, ngrids, VV10_JTILES);
+    vv10_pair_motion_scale_kernel<<<(ngrids + 255) / 256, 256, 0, stream>>>(V, rw, ngrids);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error of vv10 hess eval_pair_motion: %s\n", cudaGetErrorString(err));
         return 1;
     }
     return 0;
