@@ -111,8 +111,8 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     f1vo, f1oo, vxc1, k1ao = _contract_xc_kernel(
         td_grad, mf.xc, cp.stack((dmxpya, dmxpyb)), cp.stack((dmzooa, dmzoob)), True, True)
     nlc_kept = []
-    # the VV10 responses at the points of the two _vv10_terms below, which the
-    # grid response takes (that of rho_P is half their sum)
+    # the VV10 responses (f_t and S) at the points of the two _vv10_terms below,
+    # which the grid response takes (those of rho_P are half their sums)
     nlc_f_t = [] if td_grad.grid_response else None
     if with_nlc:
         # As in tdrks.grad_elec. VV10 is a functional of the total density:
