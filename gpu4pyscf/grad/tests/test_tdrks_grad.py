@@ -402,6 +402,23 @@ class KnownValues(unittest.TestCase):
         dg = _check_grid_response("wb97m-v", nlcgrids=(14, 50))
         assert abs(dg[0, 2] - -9.7635430826e-05) < 1e-7
 
+    def test_cphf_nlcgrids_level(self):
+        # The VV10 part of the Z-vector's response on coarser grids (the
+        # excitation energies leave VV10 out): the gradient within 1e-6 of that
+        # on mf.nlcgrids, and not the same
+        pmol = pyscf.M(atom=atom, basis="631g", verbose=0)
+        mf = dft.RKS(pmol, xc="wb97m-v").to_gpu()
+        mf.grids.atom_grid = (50, 194)
+        mf.nlcgrids.atom_grid = (50, 194)
+        mf.kernel()
+        td = mf.TDA().run(nstates=2, conv_tol=1e-8)
+        tdg = td.nuc_grad_method()
+        ref = tdg.kernel(state=1)
+        tdg.cphf_nlcgrids_level = 1
+        test = tdg.kernel(state=1)
+        d = float(abs(test - ref).max())
+        assert 1e-12 < d < 1e-6
+
     def test_vv10_f_t_one(self):
         # The f_t kernel of one trial density (each pair once) against that of
         # several, and its S against the f_t kernel on two copies of the points,

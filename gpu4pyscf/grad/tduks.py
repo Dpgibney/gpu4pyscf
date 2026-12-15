@@ -193,8 +193,10 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
         veff0momb = cp.zeros((nmob, nmob))
 
     # The orbital response of the ground state has the VV10 kernel whether or
-    # not the excitation energies have it (exclude_nlc)
-    with lib.temporary_env(td_grad.base, exclude_nlc=False):
+    # not the excitation energies have it (exclude_nlc); on coarser grids with
+    # cphf_nlcgrids_level (tdrks._zvector_response_scf)
+    with lib.temporary_env(td_grad.base, exclude_nlc=False,
+                           _scf=tdrks._zvector_response_scf(td_grad, mf)):
         vresp = td_grad.base.gen_response(hermi=1)
 
     def fvind(x):
@@ -504,16 +506,20 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True, with_k
 
 
 class Gradients(tduhf.Gradients):
-    '''TDDFT (TDA) nuclear gradients of an excited state of UKS; grid_response as
-    in grad.tdrks.Gradients.'''
+    '''TDDFT (TDA) nuclear gradients of an excited state of UKS; grid_response and
+    cphf_nlcgrids_level as in grad.tdrks.Gradients.'''
 
-    _keys = {'grid_response'}
+    _keys = {'grid_response', 'cphf_nlcgrids_level'}
 
     grid_response = False
+    cphf_nlcgrids_level = None
 
     def dump_flags(self, verbose=None):
         tduhf.Gradients.dump_flags(self, verbose)
-        logger.new_logger(self, verbose).info('grid_response = %s', self.grid_response)
+        log = logger.new_logger(self, verbose)
+        log.info('grid_response = %s', self.grid_response)
+        if self.cphf_nlcgrids_level is not None:
+            log.info('cphf_nlcgrids_level = %s', self.cphf_nlcgrids_level)
         return self
 
     grad_elec = grad_elec

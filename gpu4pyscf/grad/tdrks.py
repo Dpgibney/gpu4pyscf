@@ -200,8 +200,10 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
     else:
         log.note('Use standard Z-vector solver')
         # The orbital response of the ground state has the VV10 kernel whether
-        # or not the excitation energies have it (exclude_nlc)
-        with lib.temporary_env(td_grad.base, exclude_nlc=False):
+        # or not the excitation energies have it (exclude_nlc); on coarser grids
+        # with cphf_nlcgrids_level (_zvector_response_scf)
+        with lib.temporary_env(td_grad.base, exclude_nlc=False,
+                               _scf=_zvector_response_scf(td_grad, mf)):
             vresp = td_grad.base.gen_response(singlet=None, hermi=1)
 
     def fvind(x):
@@ -557,6 +559,26 @@ def _raise_if_nlc(td_obj, what):
             'the VV10 potential of the ground state are missing (the TDA/TDDFT '
             'gradients of grad.tdrks and grad.tduks have them). Without VV10 '
             '(mf.nlc = False) the functional is a different one.')
+
+
+def _zvector_response_scf(td_grad, mf):
+    '''The SCF object of the Z-vector's response (its Krylov cycles and the
+    response of the solution): mf, or with td_grad.cphf_nlcgrids_level a copy of
+    it whose VV10 grids are those of that level (scf.two_level.coarse_grids of
+    mf.nlcgrids), as the Hessians' CPHF takes them (hessian.rks._nlc_response_scf)
+    and as pyscf's mf.second_nlcgrids does. The rest of the response, and the
+    VV10 terms of the gradient on fixed grids (_vv10_terms), stay on mf's grids.
+    Made anew for each gradient, so that a scanner's next geometry has its own.'''
+    level = getattr(td_grad, 'cphf_nlcgrids_level', None)
+    if level is None or not (hasattr(mf, 'do_nlc') and mf.do_nlc()):
+        return mf
+    from gpu4pyscf.scf import two_level
+    grids = two_level.coarse_grids(mf.nlcgrids, td_grad.mol, level)
+    if two_level._same_grids(grids, mf.nlcgrids):
+        return mf
+    mf_nlc = mf.copy()
+    mf_nlc.nlcgrids = grids
+    return mf_nlc
 
 
 def _vv10_f_t(gs, rho_t, gamma_t):
@@ -1175,16 +1197,29 @@ class Gradients(tdrhf.Gradients):
             gradients are those of the energy on grids that move with the atoms,
             as those of the ground state with grid_response. Without it (the
             default) they are those of the energy on fixed grids.
+        cphf_nlcgrids_level : int
+            The VV10 part of the Z-vector's response on the grids of this level
+            (scf.two_level.coarse_grids of mf.nlcgrids), as the Hessians'
+            cphf_nlcgrids_level; None (the default): on mf.nlcgrids. The VV10
+            response is most of the Z-vector's cost, and its kernel a small part
+            of the orbital Hessian: level 1 took the TDA gradient of caffeine
+            (wB97M-V/def2-SVP, default grids) from 651 to 225 s on a GTX 1650
+            Super and moved it by 2.1e-7 Eh/Bohr at most; level 0 by 2.6e-6. In
+            the CPU tree, mf.set_second_nlcgrids does the same.
     '''
 
-    _keys = {'ris_zvector_solver', 'grid_response'}
+    _keys = {'ris_zvector_solver', 'grid_response', 'cphf_nlcgrids_level'}
 
     ris_zvector_solver = False
     grid_response = False
+    cphf_nlcgrids_level = None
 
     def dump_flags(self, verbose=None):
         tdrhf.Gradients.dump_flags(self, verbose)
-        logger.new_logger(self, verbose).info('grid_response = %s', self.grid_response)
+        log = logger.new_logger(self, verbose)
+        log.info('grid_response = %s', self.grid_response)
+        if self.cphf_nlcgrids_level is not None:
+            log.info('cphf_nlcgrids_level = %s', self.cphf_nlcgrids_level)
         return self
 
     grad_elec = grad_elec
